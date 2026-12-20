@@ -16,7 +16,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S2.2"
+VERSION = "S2.3"
 
 DEFAULTS = {
     "simulated": True,
@@ -84,7 +84,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.2"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.3"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -132,10 +132,28 @@ def signal(inst):
         vol_quote = sum(float(r[7] or 0) for r in rows)
     except Exception:
         vol_quote = 0.0
+    _ck=_sig_cache.get(inst)
+    if _ck and time.time()-_ck[0]<120:
+        trend_1h,funding=_ck[1],_ck[2]
+        return {"inst": inst, "price": price, "score": score, "atr_pct": atr_pct,"vol_quote_20h": vol_quote, "trend_1h": trend_1h, "funding": funding,"side": "long" if score >= 0 else "short"}
+    # S2.3大周期趋势过滤: 1h EMA9/21方向
+    try:
+        r1=candles(inst,bar="1H",limit=40); c1=[float(r[4]) for r in r1]
+        trend_1h=ema(c1,9)/ema(c1,21)-1
+    except Exception:
+        trend_1h=0.0
+    # S2.3资金费率拥挤度(公开接口)
+    try:
+        fr=http("GET", f"/api/v5/public/funding-rate?instId={inst}")
+        funding=float(fr[0].get("fundingRate") or 0) if fr else 0.0
+    except Exception:
+        funding=0.0
+    _sig_cache[inst]=(time.time(),trend_1h,funding)
     return {"inst": inst, "price": price, "score": score, "atr_pct": atr_pct,
-            "vol_quote_20h": vol_quote,
+            "vol_quote_20h": vol_quote, "trend_1h": trend_1h, "funding": funding,
             "side": "long" if score >= 0 else "short"}
 
+_sig_cache={}
 _instruments = {}
 def instrument(inst):
     if inst not in _instruments:
@@ -200,7 +218,7 @@ def plan_open(sig, margin, leverage, plan_name=None):
         return None
     notional = sz * price * ct_val * ct_mult
     # 止损距离：ATR 驱动，并保证在强平距离（约 1/杠杆）之内留余量
-    sl_pct = min(max(sig["atr_pct"] * 1.0, 0.0035), 0.8 / leverage)
+    sl_pct = min(max(sig["atr_pct"] * 1.0, 0.0035), 0.7 / leverage)  # S2.3止损距强平留>=30%缓冲
     tp_pct = max(sl_pct * 1.8, 0.0045)
     if plan_name == "beitianmen":
         tp_pct = max(tp_pct, sig["atr_pct"] * 2.2)  # S2.0北止盈拉长ATR*2.2让利润跑, 南不变
@@ -616,7 +634,7 @@ def scan_once():
         else: line1,line2,peak_min=0.7,0.5,plan_cfg["take_profit_min_usdt"]
         trigger = None
         # 浮盈达保证金15%先落1/4揣兜(每仓一次)
-        if margin and upl>=margin*0.15 and not st.setdefault("pocket_done",{}).get(inst):
+        if margin and upl>=margin*0.12 and not st.setdefault("pocket_done",{}).get(inst):
             trigger=(0,0.25)
         elif peak >= peak_min and upl > 0:
             if stage == 0 and upl <= peak * line1:
@@ -633,7 +651,7 @@ def scan_once():
             part = round_step(pos/4 if trigger[0]==0 else pos/3 if trigger[0]==1 else pos/2, lot)
             if part >= min_sz and pos - part >= min_sz:
                 log({"action": "partial_take_profit", "plan": meta["plan"], "inst": inst,
-                     "reason": ("pocket_quarter_15pct" if trigger[0]==0 else f"peak_drawdown_to_{int(trigger[1]*100)}pct_stage{trigger[0]}"), "trend_mode": tmode, "trend_mom_5m": tmom,
+                     "reason": ("pocket_quarter_12pct" if trigger[0]==0 else f"peak_drawdown_to_{int(trigger[1]*100)}pct_stage{trigger[0]}"), "trend_mode": tmode, "trend_mom_5m": tmom,
                      "upl": round(upl,4), "peak": round(peak,4),
                      "drawdown_pct": round(1 - upl/peak, 4) if peak else None,
                      "close_sz": part, "remaining_sz": round(pos-part,8),
@@ -691,6 +709,19 @@ def scan_once():
                     log({"action": "liquidity_skip", "plan": plan_name, "inst": c["inst"],
                          "vol_quote_20h": round(c.get("vol_quote_20h",0)), "atr_pct": round(c.get("atr_pct",0),5)})
             cands = _kept
+        # S2.3灵活过滤: 死区/逆大周期降仓/资金费拥挤降仓, 不一刀切禁开
+        _f=[]
+        for c in cands:
+            c["size_factor"]=1.0
+            if (c["side"]=="long") != (c.get("trend_1h",0)>=0) and abs(c.get("trend_1h",0))>0.002:
+                c["size_factor"]*=0.5; log({"action":"counter_trend_halve","plan":plan_name,"inst":c["inst"],"trend_1h":round(c["trend_1h"],5)})
+            f=c.get("funding",0)
+            if (c["side"]=="long" and f>0.001) or (c["side"]=="short" and f<-0.001):
+                log({"action":"funding_crowded_skip","plan":plan_name,"inst":c["inst"],"funding":f}); continue
+            if (c["side"]=="long" and f>0.0005) or (c["side"]=="short" and f<-0.0005):
+                c["size_factor"]*=0.5; log({"action":"funding_crowded_halve","plan":plan_name,"inst":c["inst"],"funding":f})
+            _f.append(c)
+        cands=_f
         cands.sort(key=lambda s: abs(s["score"]), reverse=True)
         chosen = cands[:slots]
         weights = WEIGHTS[len(mine):len(mine) + len(chosen)]
@@ -729,7 +760,15 @@ def scan_once():
         queue = list(cands)
         slot = 0
         while slot < len(margins) and queue:
-            sig = queue.pop(0); margin = margins[slot]
+            sig = queue.pop(0); margin = margins[slot] * sig.get("size_factor",1.0)
+            # S2.3风险预算: 单笔计划亏损 北<=权益2.5% 南<=3%(模拟冲刺), 保证金=风险/(止损%*杠杆)封顶
+            _lev=pc.get("strong_leverage",pc["leverage"]) if abs(sig["score"])>=pc.get("strong_score",9) else pc["leverage"]
+            _sl=min(max(sig["atr_pct"]*1.0,0.0035),0.7/_lev)
+            _risk=equity_now*(0.025 if plan_name=="beitianmen" else 0.03)  # 模拟冲刺版; 实盘收紧到1.5%/2%
+            _cap=_risk/(_sl*_lev) if _sl and _lev else margin
+            if margin>_cap:
+                log({"action":"risk_budget_cap","plan":plan_name,"inst":sig["inst"],"margin_before":round(margin,2),"margin_after":round(_cap,2),"risk_budget":round(_risk,2)})
+                margin=_cap
             if sig["inst"] in occupied:
                 continue
             try:
@@ -773,13 +812,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.2"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.3"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.2"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.3"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

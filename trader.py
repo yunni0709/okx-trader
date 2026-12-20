@@ -1,3 +1,4 @@
+# S2.5 防反复横跳(北FIL/PEPE/INJ硬砍重开教训):同币硬砍后同方向冷却15分钟,信号反转可提前;连续2次硬砍该币降仓50%;北震荡市(无强信号)门槛0.0003->0.0015。南发力保留,北稳。仅模拟。
 # S2.4 南仓发力(用户授权换币/加杠杆):南扩池SOL/DOGE/XRP/ADA/LTC/BCH/BTC/ETH/DOT与北零重叠,杠杆35/50,风险4%,部署120%,6仓,同向75%;北不变。仅模拟。
 # OKX 本地交易程序 S1.5 硬砍收紧/零冷却滚动/20秒扫盘 (S1.4冲刺) 冲刺版：2026-12-21 12:00前 北≥1300/南≥200，达标停开只落袋；北部署权益90%/50-75倍/同向≤75%，南全部署/25-35倍
 # S1.3 孤儿仓自动接管：不在state的持仓按币种归属南北、peak=当前浮盈，正常落袋硬砍
@@ -17,7 +18,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S2.4"
+VERSION = "S2.5"
 
 DEFAULTS = {
     "simulated": True,
@@ -85,7 +86,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.4"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.5"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -355,12 +356,12 @@ def load_state():
             st = json.load(open(STATE_PATH, encoding="utf-8"))
             # S1.2: peak_upl/take_stage/breakeven 持久化恢复，换版重启不清零
             st.setdefault("positions", {}); st.setdefault("cooldown_until", {})
-            st.setdefault("peak_upl", {}); st.setdefault("take_stage", {}); st.setdefault("breakeven_done", {})
+            st.setdefault("peak_upl", {}); st.setdefault("take_stage", {}); st.setdefault("breakeven_done", {}); st.setdefault("hard_cut_history", {})  # S2.5硬砍冷却/连砍计数持久化,重启不丢
             st.setdefault("realized", {"beitianmen": 0.0, "nantianmen": 0.0})
             return st
         except Exception:
             pass
-    return {"positions": {}, "cooldown_until": {}, "peak_upl": {}, "take_stage": {}, "breakeven_done": {}, "realized": {"beitianmen": 0.0, "nantianmen": 0.0}, "season": "S1"}
+    return {"positions": {}, "cooldown_until": {}, "hard_cut_history": {}, "peak_upl": {}, "take_stage": {}, "breakeven_done": {}, "realized": {"beitianmen": 0.0, "nantianmen": 0.0}, "season": "S1"}
 
 def save_state(st):
     with open(STATE_PATH, "w", encoding="utf-8") as f:
@@ -494,6 +495,48 @@ def _age_min(meta):
     except Exception:
         return 0
 
+
+# ---------- S2.5 防反复横跳 ----------
+HARD_CUT_COOLDOWN_SECONDS = 900  # 同币硬砍后同方向15分钟不重开
+HARD_CUT_STREAK_WINDOW = 4 * 3600  # 4小时内连砍才算连续,太久远的旧账不连坐
+def register_hard_cut(st, inst, plan, side, reason="hard_cut", now=None):
+    """登记硬砍:同方向冷却15分钟(信号反转可提前),连砍计数+1。返回记录。"""
+    now = time.time() if now is None else now
+    hist = st.setdefault("hard_cut_history", {})
+    rec = hist.get(inst) or {}
+    streak = int(rec.get("streak", 0)) + 1 if now - float(rec.get("last_ts", 0)) <= HARD_CUT_STREAK_WINDOW else 1
+    rec = {"streak": streak, "last_ts": now, "last_side": side, "plan": plan,
+           "blocked_side": side, "until": now + HARD_CUT_COOLDOWN_SECONDS, "reason": reason}
+    hist[inst] = rec
+    log({"action": "hard_cut_cooldown_15m", "plan": plan, "inst": inst, "side": side,
+         "streak": streak, "cooldown_seconds": HARD_CUT_COOLDOWN_SECONDS,
+         "reopen_rule": "15分钟后或信号反转", "halve_next": streak >= 2})
+    return rec
+
+def hard_cut_blocked(rec, side, now=None):
+    """冷却期内同方向禁开;信号反转(方向与被砍方向相反)放行。"""
+    if not rec:
+        return False
+    now = time.time() if now is None else now
+    return now < float(rec.get("until", 0)) and side == rec.get("blocked_side")
+
+def repeat_hard_cut_factor(rec, now=None):
+    """连续>=2次硬砍的币下次开仓降仓50%,直到一笔盈利平仓清零计数。"""
+    if not rec:
+        return 1.0
+    now = time.time() if now is None else now
+    if now - float(rec.get("last_ts", 0)) > HARD_CUT_STREAK_WINDOW:
+        return 1.0
+    return 0.5 if int(rec.get("streak", 0)) >= 2 else 1.0
+
+def effective_min_score(plan_name, scores, base_min):
+    """北震荡市提门槛:全池无强信号(|score|>=0.006)视为震荡,门槛抬到0.0015防弱信号反复横跳;南发力不抬。"""
+    if plan_name != "beitianmen" or not scores:
+        return base_min, False
+    if max(abs(x) for x in scores) >= 0.006:
+        return base_min, False
+    return max(base_min * 5, 0.0015), True
+
 def scan_once():
     st = load_state()
     live = positions()
@@ -516,9 +559,17 @@ def scan_once():
                     pnl = float(hist[0].get("realizedPnl") or 0)
                     st["realized"][meta["plan"]] = round(st["realized"].get(meta["plan"], 0.0) + pnl, 4)
                     log({"action": "position_closed", "plan": meta["plan"], "inst": inst, "realized_pnl": pnl})
+                    # S2.5: 盈利平仓清连砍计数;止损式大亏平仓同样进冷却,防立刻同向重开
+                    if pnl > 0:
+                        st.setdefault("hard_cut_history", {}).pop(inst, None)
+                    else:
+                        _pc = CFG["plans"][meta["plan"]]; _mar = float(meta.get("margin_est") or 0)
+                        _line = min(_pc["hard_cut_usdt"], _mar * _pc["hard_cut_margin_pct"]) if _mar else _pc["hard_cut_usdt"]
+                        if pnl <= -_line:
+                            register_hard_cut(st, inst, meta["plan"], meta["side"], "stop_loss_close")
             except Exception as e:
                 log({"action": "realized_lookup_error", "inst": inst, "error": str(e)})
-            st["cooldown_until"].pop(inst, None)  # S1.5零冷却: 平仓同轮立刻补仓滚动
+            st["cooldown_until"].pop(inst, None)  # S2.5: 普通平仓零冷却滚动;硬砍币走hard_cut_history同向冷却15分钟
             del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
 
     # S2.1急跌快速硬砍预检: 先把所有仓硬砍查完再做轮动/趋势等慢调用, 防FIL式单笔-61远超硬砍线
@@ -533,6 +584,7 @@ def scan_once():
             if not DRY:
                 try: close(inst, meta["side"], abs(float(p["pos"])))
                 except Exception as e: log({"action": "hard_cut_error", "inst": inst, "error": str(e)}); continue
+                register_hard_cut(st, inst, meta["plan"], meta["side"], "hard_cut_fast")
                 del st["positions"][inst]; st["peak_upl"].pop(inst,None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); live_by_inst.pop(inst, None)
     # S2.1同向急跌降敞口: 同计划>=3仓同向且合计浮亏超线(北25/南3), 先砍最亏2仓, 不等逐个硬砍
     for plan_name, crash_line in (("beitianmen", 25), ("nantianmen", 3)):
@@ -548,6 +600,7 @@ def scan_once():
                     if not DRY:
                         try: close(inst, meta["side"], abs(float(live_by_inst[inst]["pos"])))
                         except Exception as e: log({"action": "crash_de_risk_error", "inst": inst, "error": str(e)}); continue
+                        register_hard_cut(st, inst, plan_name, meta["side"], "crash_de_risk_close")
                         del st["positions"][inst]; st["peak_upl"].pop(inst,None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); live_by_inst.pop(inst, None)
                 break
     # 1) 管理已有仓位：硬砍 / 高点回落30%分批收袋（只管本程序开的仓，分账明确）
@@ -567,7 +620,8 @@ def scan_once():
                     close(inst, meta["side"], abs(float(p["pos"])))
                 except Exception as e:
                     log({"action": "hard_cut_error", "inst": inst, "error": str(e)}); continue
-                # 释放槽位: 同轮开仓环节立刻滚动补仓, 零冷却
+                # S2.5释放槽位补别的币;被砍币同方向冷却15分钟不立刻重开
+                register_hard_cut(st, inst, meta["plan"], meta["side"], "hard_cut")
                 del st["positions"][inst]; st["peak_upl"].pop(inst,None)
                 st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
                 live_by_inst.pop(inst, None)
@@ -647,7 +701,14 @@ def scan_once():
         if upl <= -hard:
             log({"action": "hard_cut", "plan": meta["plan"], "inst": inst, "upl": upl, "peak": peak, "dry_run": DRY})
             if not DRY:
-                close(inst, side, pos)
+                try:
+                    close(inst, side, pos)
+                    register_hard_cut(st, inst, meta["plan"], side, "hard_cut")
+                    del st["positions"][inst]; st["peak_upl"].pop(inst,None)
+                    st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
+                    live_by_inst.pop(inst, None)
+                except Exception as e:
+                    log({"action": "hard_cut_error", "inst": inst, "error": str(e)})
         elif trigger:
             spec = instrument(inst); lot = float(spec["lotSz"]); min_sz = float(spec["minSz"])
             # stage1平当前1/3，stage2再平剩余1/2≈原仓1/3
@@ -701,7 +762,31 @@ def scan_once():
                 cands.append(signal(inst))
             except Exception as e:
                 log({"action": "signal_error", "inst": inst, "error": str(e)})
-        cands = [c for c in cands if abs(c["score"]) >= pc.get("min_score", 0)]  # S1.4信号门槛降低, 增加开仓频率
+        _eff_min, _choppy = effective_min_score(plan_name, [c["score"] for c in cands], pc.get("min_score", 0))
+        if _choppy:
+            log({"action": "choppy_threshold_raise", "plan": plan_name,
+                 "min_score_before": pc.get("min_score", 0), "min_score_after": _eff_min,
+                 "max_abs_score": round(max((abs(c["score"]) for c in cands), default=0), 5),
+                 "reason": "北全池无强信号=震荡市,弱信号不反复横跳"})
+        cands = [c for c in cands if abs(c["score"]) >= _eff_min]
+        # S2.5硬砍冷却:同方向15分钟禁开,信号反转放行;连砍>=2次降仓50%(size_factor在下方过滤段叠加)
+        _kept2 = []
+        for c in cands:
+            _rec = st.setdefault("hard_cut_history", {}).get(c["inst"])
+            if hard_cut_blocked(_rec, c["side"]):
+                log({"action": "hard_cut_cooldown_skip", "plan": plan_name, "inst": c["inst"],
+                     "side": c["side"], "streak": _rec.get("streak"),
+                     "cooldown_left_seconds": round(float(_rec.get("until",0)) - time.time())})
+                continue
+            if _rec and time.time() < float(_rec.get("until", 0)) and c["side"] != _rec.get("blocked_side"):
+                log({"action": "hard_cut_reversal_bypass", "plan": plan_name, "inst": c["inst"],
+                     "side": c["side"], "blocked_side": _rec.get("blocked_side"), "streak": _rec.get("streak")})
+            c["repeat_factor"] = repeat_hard_cut_factor(_rec)
+            if c["repeat_factor"] < 1.0:
+                log({"action": "repeat_hard_cut_halve", "plan": plan_name, "inst": c["inst"],
+                     "streak": _rec.get("streak"), "size_factor": c["repeat_factor"]})
+            _kept2.append(c)
+        cands = _kept2
         if plan_name == "beitianmen":
             # S1.8北小币流动性过滤: 20h成交额>=500万USDT且ATR<=2%(避极端波动/薄盘), 不合格跳过不堵槽
             _kept = []
@@ -715,7 +800,7 @@ def scan_once():
         # S2.3灵活过滤: 死区/逆大周期降仓/资金费拥挤降仓, 不一刀切禁开
         _f=[]
         for c in cands:
-            c["size_factor"]=1.0
+            c["size_factor"]=c.get("repeat_factor",1.0)  # S2.5连砍降仓在此叠加逆趋势/资金费降仓
             if (c["side"]=="long") != (c.get("trend_1h",0)>=0) and abs(c.get("trend_1h",0))>0.002:
                 c["size_factor"]*=0.5; log({"action":"counter_trend_halve","plan":plan_name,"inst":c["inst"],"trend_1h":round(c["trend_1h"],5)})
             f=c.get("funding",0)
@@ -815,13 +900,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.3"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.5"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.3"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.5"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

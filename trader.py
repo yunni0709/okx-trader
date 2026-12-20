@@ -1,3 +1,4 @@
+# S2.4 南仓发力(用户授权换币/加杠杆):南扩池SOL/DOGE/XRP/ADA/LTC/BCH/BTC/ETH/DOT与北零重叠,杠杆35/50,风险4%,部署120%,6仓,同向75%;北不变。仅模拟。
 # OKX 本地交易程序 S1.5 硬砍收紧/零冷却滚动/20秒扫盘 (S1.4冲刺) 冲刺版：2026-12-21 12:00前 北≥1300/南≥200，达标停开只落袋；北部署权益90%/50-75倍/同向≤75%，南全部署/25-35倍
 # S1.3 孤儿仓自动接管：不在state的持仓按币种归属南北、peak=当前浮盈，正常落袋硬砍
 # S1.2 高点落袋强化：peak持久化/北峰值≥6回落70%平1/3、50%再平1/3/南≥1.5/30秒扫盘/创新高移保本止损
@@ -16,7 +17,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S2.3"
+VERSION = "S2.4"
 
 DEFAULTS = {
     "simulated": True,
@@ -33,11 +34,11 @@ DEFAULTS = {
                        "coins": ["OP", "NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "INJ", "FIL", "AVAX"],  # S1.8北小币池
                        "max_margin_per_position": 200, "hard_cut_usdt": 10, "hard_cut_margin_pct": 0.08,
                        "take_profit_min_usdt": 6},
-        "nantianmen": {"initial": 150, "fail_line": 60, "target": 200, "budget": 150, "deploy_pct": 1.0,
-                       "leverage": 25, "strong_leverage": 35, "strong_score": 0.010, "min_score": 0.001,
-                       "same_dir_cap": 0.75, "max_positions": 5,
-                       "coins": ["BTC", "ETH", "SOL", "XRP", "DOGE"],  # S1.8南主流池(基数小经不起小币亏损)
-                       "max_margin_per_position": 45, "hard_cut_usdt": 1.2, "hard_cut_margin_pct": 0.06,
+        "nantianmen": {"initial": 150, "fail_line": 60, "target": 200, "budget": 180, "deploy_pct": 1.2,
+                       "leverage": 35, "strong_leverage": 50, "strong_score": 0.006, "min_score": 0.0005,
+                       "same_dir_cap": 0.75, "max_positions": 6,
+                       "coins": ["SOL", "DOGE", "XRP", "ADA", "LTC", "BCH", "BTC", "ETH", "DOT"],  # S2.4南扩池高波动主流+次主流,与北零重叠(LINK/AVAX归北) S1.8南主流池(基数小经不起小币亏损)
+                       "max_margin_per_position": 60, "hard_cut_usdt": 1.6, "hard_cut_margin_pct": 0.06,
                        "take_profit_min_usdt": 1.5},
     },
 }
@@ -64,11 +65,11 @@ if CFG["plans"]["beitianmen"].get("target", 0) < 2000:
     CFG["plans"]["beitianmen"]["target"] = 2000
 CFG["plans"]["beitianmen"]["budget"] = max(CFG["plans"]["beitianmen"].get("budget",0), 1260)
 # S1.8币池对调强制生效(旧config coins不覆盖): 南主流25-35倍, 北小币50-75倍, 目标北2000南200不变
-CFG["plans"]["nantianmen"]["coins"] = ["BTC", "ETH", "SOL", "XRP", "DOGE"]
+CFG["plans"]["nantianmen"]["coins"] = ["SOL", "DOGE", "XRP", "ADA", "LTC", "BCH", "BTC", "ETH", "DOT"]  # S2.4南扩池强制,旧config不覆盖
 CFG["plans"]["beitianmen"]["coins"] = ["OP", "NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "INJ", "FIL", "AVAX"]
 # S1.9北小币风控强制: 单仓保证金封顶200, 杠杆封顶35(防NEAR爆亏), 旧config不覆盖
 _b=CFG["plans"]["beitianmen"]; _b["max_margin_per_position"]=min(_b.get("max_margin_per_position",200),200); _b["leverage"]=min(_b.get("leverage",35),35); _b["strong_leverage"]=min(_b.get("strong_leverage",35),35); _b["same_dir_cap"]=0.65; _b["hard_cut_usdt"]=8; _b["hard_cut_margin_pct"]=0.06  # S2.1急跌教训: 北同向封顶85%->65%, 硬砍10/8%->8/6%
-_n=CFG["plans"]["nantianmen"]; _n["same_dir_cap"]=0.65; _n["hard_cut_usdt"]=1.0; _n["hard_cut_margin_pct"]=0.05  # S2.1南同向65%, 硬砍1.2/6%->1.0/5%
+_n=CFG["plans"]["nantianmen"]; _n["same_dir_cap"]=0.75; _n["hard_cut_usdt"]=1.6; _n["hard_cut_margin_pct"]=0.06; _n["leverage"]=35; _n["strong_leverage"]=50; _n["deploy_pct"]=1.2; _n["budget"]=max(_n.get("budget",0),180); _n["max_positions"]=6; _n["max_margin_per_position"]=60; _n["strong_score"]=0.006; _n["min_score"]=0.0005  # S2.4南发力强制,北不变  # S2.4南同向75%硬砍1.6/6%
 DRY = bool(CFG.get("dry_run", True))
 KEYS_OK = all(CFG.get(k) and "填" not in str(CFG.get(k)) for k in ("api_key", "secret_key", "passphrase"))
 
@@ -84,7 +85,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.3"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.4"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -221,7 +222,9 @@ def plan_open(sig, margin, leverage, plan_name=None):
     sl_pct = min(max(sig["atr_pct"] * 1.0, 0.0035), 0.7 / leverage)  # S2.3止损距强平留>=30%缓冲
     tp_pct = max(sl_pct * 1.8, 0.0045)
     if plan_name == "beitianmen":
-        tp_pct = max(tp_pct, sig["atr_pct"] * 2.2)  # S2.0北止盈拉长ATR*2.2让利润跑, 南不变
+        tp_pct = max(tp_pct, sig["atr_pct"] * 2.2)  # S2.0北
+    if plan_name == "nantianmen":
+        tp_pct = max(tp_pct, sig["atr_pct"] * 2.0)  # S2.4南止盈ATR*2.0让利润跑 # S2.0北止盈拉长ATR*2.2让利润跑, 南不变
     if sig["side"] == "long":
         tp = round_step(price * (1 + tp_pct), tick); sl = round_step(price * (1 - sl_pct), tick)
     else:
@@ -363,7 +366,7 @@ def save_state(st):
     with open(STATE_PATH, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=2)
 
-WEIGHTS = [0.26, 0.22, 0.20, 0.17, 0.15]  # 不等分配：信号越强分得越多
+WEIGHTS = [0.26, 0.22, 0.20, 0.17, 0.15, 0.10]  # S2.4南6仓(前5不变北不受影响)  # 不等分配：信号越强分得越多
 
 def write_snapshot(st, live):
     live_by = {p["instId"]: p for p in live}
@@ -426,7 +429,7 @@ def move_sl_to_breakeven(inst, meta, p):
         return False
 
 
-NAN_COINS = {"BTC", "ETH", "SOL", "XRP", "DOGE"}  # S1.8主流→南, 小币→北
+NAN_COINS = {"BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LTC", "BCH", "DOT"}  # S2.4南扩池,北池币归北零重叠
 def adopt_orphans(st, live):
     """S1.3 接管孤儿仓：全部持仓里不在state的，按新币池归属（主流5币→南，小币→北）
     写入state，peak=当前浮盈，之后正常高点落袋/硬砍/保本止损。每轮扫盘都查，
@@ -764,7 +767,7 @@ def scan_once():
             # S2.3风险预算: 单笔计划亏损 北<=权益2.5% 南<=3%(模拟冲刺), 保证金=风险/(止损%*杠杆)封顶
             _lev=pc.get("strong_leverage",pc["leverage"]) if abs(sig["score"])>=pc.get("strong_score",9) else pc["leverage"]
             _sl=min(max(sig["atr_pct"]*1.0,0.0035),0.7/_lev)
-            _risk=equity_now*(0.025 if plan_name=="beitianmen" else 0.03)  # 模拟冲刺版; 实盘收紧到1.5%/2%
+            _risk=equity_now*(0.025 if plan_name=="beitianmen" else 0.04)  # S2.4南4%北2.5%不变  # 模拟冲刺版; 实盘收紧到1.5%/2%
             _cap=_risk/(_sl*_lev) if _sl and _lev else margin
             if margin>_cap:
                 log({"action":"risk_budget_cap","plan":plan_name,"inst":sig["inst"],"margin_before":round(margin,2),"margin_after":round(_cap,2),"risk_budget":round(_risk,2)})

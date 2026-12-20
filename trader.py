@@ -1,3 +1,4 @@
+# S2.6 南部署修复(S2.5冷却致南只剩2仓):南硬砍同向冷却15->5分钟(旧state记录按last_ts+5分钟自动缩短,信号反转仍可提前),南池冷却币>=3时信号门槛0.0005->0.0002(>=5时->0.0001)放宽补仓;北冷却保持15分钟/震荡提门槛不变。仅模拟。
 # S2.5 防反复横跳(北FIL/PEPE/INJ硬砍重开教训):同币硬砍后同方向冷却15分钟,信号反转可提前;连续2次硬砍该币降仓50%;北震荡市(无强信号)门槛0.0003->0.0015。南发力保留,北稳。仅模拟。
 # S2.4 南仓发力(用户授权换币/加杠杆):南扩池SOL/DOGE/XRP/ADA/LTC/BCH/BTC/ETH/DOT与北零重叠,杠杆35/50,风险4%,部署120%,6仓,同向75%;北不变。仅模拟。
 # OKX 本地交易程序 S1.5 硬砍收紧/零冷却滚动/20秒扫盘 (S1.4冲刺) 冲刺版：2026-12-21 12:00前 北≥1300/南≥200，达标停开只落袋；北部署权益90%/50-75倍/同向≤75%，南全部署/25-35倍
@@ -18,7 +19,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S2.5"
+VERSION = "S2.6"
 
 DEFAULTS = {
     "simulated": True,
@@ -86,7 +87,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.5"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.6"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -496,21 +497,36 @@ def _age_min(meta):
         return 0
 
 
-# ---------- S2.5 防反复横跳 ----------
-HARD_CUT_COOLDOWN_SECONDS = 900  # 同币硬砍后同方向15分钟不重开
+# ---------- S2.5 防反复横跳 / S2.6 南冷却缩短 ----------
+HARD_CUT_COOLDOWN_SECONDS = 900  # 北:同币硬砍后同方向15分钟不重开(保持不变)
+SOUTH_HARD_CUT_COOLDOWN_SECONDS = 300  # S2.6南:5分钟(S2.5的15分钟致南只剩2仓、部署不足)
 HARD_CUT_STREAK_WINDOW = 4 * 3600  # 4小时内连砍才算连续,太久远的旧账不连坐
+def hard_cut_cooldown_seconds(plan):
+    return SOUTH_HARD_CUT_COOLDOWN_SECONDS if plan == "nantianmen" else HARD_CUT_COOLDOWN_SECONDS
+
+def hard_cut_until(rec):
+    """冷却截止时刻。S2.6迁移:S2.5旧state里南记录until=last_ts+900,按南5分钟封顶自动缩短,不用等满15分钟。"""
+    if not rec:
+        return 0.0
+    until = float(rec.get("until", 0) or 0)
+    last_ts = float(rec.get("last_ts", 0) or 0)
+    if rec.get("plan") == "nantianmen" and last_ts:
+        until = min(until, last_ts + SOUTH_HARD_CUT_COOLDOWN_SECONDS)
+    return until
+
 def register_hard_cut(st, inst, plan, side, reason="hard_cut", now=None):
-    """登记硬砍:同方向冷却15分钟(信号反转可提前),连砍计数+1。返回记录。"""
+    """登记硬砍:同方向冷却(南5分钟/北15分钟,信号反转可提前),连砍计数+1。返回记录。"""
     now = time.time() if now is None else now
     hist = st.setdefault("hard_cut_history", {})
     rec = hist.get(inst) or {}
     streak = int(rec.get("streak", 0)) + 1 if now - float(rec.get("last_ts", 0)) <= HARD_CUT_STREAK_WINDOW else 1
+    cd = hard_cut_cooldown_seconds(plan)
     rec = {"streak": streak, "last_ts": now, "last_side": side, "plan": plan,
-           "blocked_side": side, "until": now + HARD_CUT_COOLDOWN_SECONDS, "reason": reason}
+           "blocked_side": side, "until": now + cd, "reason": reason}
     hist[inst] = rec
-    log({"action": "hard_cut_cooldown_15m", "plan": plan, "inst": inst, "side": side,
-         "streak": streak, "cooldown_seconds": HARD_CUT_COOLDOWN_SECONDS,
-         "reopen_rule": "15分钟后或信号反转", "halve_next": streak >= 2})
+    log({"action": "hard_cut_cooldown", "plan": plan, "inst": inst, "side": side,
+         "streak": streak, "cooldown_seconds": cd, "cooldown_minutes": cd // 60,
+         "reopen_rule": f"{cd // 60}分钟后或信号反转", "halve_next": streak >= 2})
     return rec
 
 def hard_cut_blocked(rec, side, now=None):
@@ -518,7 +534,22 @@ def hard_cut_blocked(rec, side, now=None):
     if not rec:
         return False
     now = time.time() if now is None else now
-    return now < float(rec.get("until", 0)) and side == rec.get("blocked_side")
+    return now < hard_cut_until(rec) and side == rec.get("blocked_side")
+
+def south_cooled_count(st, pc, now=None):
+    """南池当前处于硬砍冷却(未到期)的币数,供门槛放宽判断。"""
+    now = time.time() if now is None else now
+    hist = st.get("hard_cut_history", {}) or {}
+    return sum(1 for coin in pc.get("coins", [])
+               if hard_cut_until(hist.get(f"{coin}-USDT-SWAP")) > now)
+
+def south_relaxed_min_score(base_min, cooled_count):
+    """S2.6南补仓放宽:冷却币>=3门槛降到0.4倍(0.0005->0.0002),>=5降到0.2倍(->0.0001);其余不变。"""
+    if cooled_count >= 5:
+        return min(base_min, max(0.0001, base_min * 0.2))
+    if cooled_count >= 3:
+        return min(base_min, max(0.0002, base_min * 0.4))
+    return base_min
 
 def repeat_hard_cut_factor(rec, now=None):
     """连续>=2次硬砍的币下次开仓降仓50%,直到一笔盈利平仓清零计数。"""
@@ -569,7 +600,7 @@ def scan_once():
                             register_hard_cut(st, inst, meta["plan"], meta["side"], "stop_loss_close")
             except Exception as e:
                 log({"action": "realized_lookup_error", "inst": inst, "error": str(e)})
-            st["cooldown_until"].pop(inst, None)  # S2.5: 普通平仓零冷却滚动;硬砍币走hard_cut_history同向冷却15分钟
+            st["cooldown_until"].pop(inst, None)  # S2.5: 普通平仓零冷却滚动;硬砍币走hard_cut_history同向冷却(南5/北15分钟)
             del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
 
     # S2.1急跌快速硬砍预检: 先把所有仓硬砍查完再做轮动/趋势等慢调用, 防FIL式单笔-61远超硬砍线
@@ -620,7 +651,7 @@ def scan_once():
                     close(inst, meta["side"], abs(float(p["pos"])))
                 except Exception as e:
                     log({"action": "hard_cut_error", "inst": inst, "error": str(e)}); continue
-                # S2.5释放槽位补别的币;被砍币同方向冷却15分钟不立刻重开
+                # S2.5释放槽位补别的币;被砍币同方向冷却(南5/北15分钟)不立刻重开
                 register_hard_cut(st, inst, meta["plan"], meta["side"], "hard_cut")
                 del st["positions"][inst]; st["peak_upl"].pop(inst,None)
                 st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
@@ -763,22 +794,32 @@ def scan_once():
             except Exception as e:
                 log({"action": "signal_error", "inst": inst, "error": str(e)})
         _eff_min, _choppy = effective_min_score(plan_name, [c["score"] for c in cands], pc.get("min_score", 0))
+        if plan_name == "nantianmen":
+            # S2.6: 南冷却币多时放宽信号门槛补仓,防只剩2仓部署不足;北不放宽
+            _cooled = south_cooled_count(st, pc)
+            _relaxed = south_relaxed_min_score(_eff_min, _cooled)
+            if _relaxed < _eff_min:
+                log({"action": "south_cooldown_threshold_relax", "plan": plan_name,
+                     "cooled_count": _cooled, "slots": slots, "positions": len(mine),
+                     "min_score_before": _eff_min, "min_score_after": _relaxed,
+                     "reason": "南冷却币多,放宽门槛补仓保部署"})
+                _eff_min = _relaxed
         if _choppy:
             log({"action": "choppy_threshold_raise", "plan": plan_name,
                  "min_score_before": pc.get("min_score", 0), "min_score_after": _eff_min,
                  "max_abs_score": round(max((abs(c["score"]) for c in cands), default=0), 5),
                  "reason": "北全池无强信号=震荡市,弱信号不反复横跳"})
         cands = [c for c in cands if abs(c["score"]) >= _eff_min]
-        # S2.5硬砍冷却:同方向15分钟禁开,信号反转放行;连砍>=2次降仓50%(size_factor在下方过滤段叠加)
+        # S2.5硬砍冷却/S2.6南5分钟北15分钟:同方向禁开,信号反转放行;连砍>=2次降仓50%(size_factor在下方过滤段叠加)
         _kept2 = []
         for c in cands:
             _rec = st.setdefault("hard_cut_history", {}).get(c["inst"])
             if hard_cut_blocked(_rec, c["side"]):
                 log({"action": "hard_cut_cooldown_skip", "plan": plan_name, "inst": c["inst"],
                      "side": c["side"], "streak": _rec.get("streak"),
-                     "cooldown_left_seconds": round(float(_rec.get("until",0)) - time.time())})
+                     "cooldown_left_seconds": round(hard_cut_until(_rec) - time.time())})
                 continue
-            if _rec and time.time() < float(_rec.get("until", 0)) and c["side"] != _rec.get("blocked_side"):
+            if _rec and time.time() < hard_cut_until(_rec) and c["side"] != _rec.get("blocked_side"):
                 log({"action": "hard_cut_reversal_bypass", "plan": plan_name, "inst": c["inst"],
                      "side": c["side"], "blocked_side": _rec.get("blocked_side"), "streak": _rec.get("streak")})
             c["repeat_factor"] = repeat_hard_cut_factor(_rec)
@@ -900,13 +941,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.5"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.6"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.5"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.6"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

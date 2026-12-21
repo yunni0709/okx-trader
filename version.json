@@ -1,1 +1,6 @@
-{"version": "S3.10", "notes": "S3.10 fix missing-position fallback dead code (store price/sz, never drop tracking without history, pending realized booking for hard-cut closes)", "download_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py"}
+{
+  "version": "S3.10",
+  "notes": "S3.10 fix missing-position fallback dead code (store price/sz, never drop tracking without history, pending realized booking for hard-cut closes)",
+  "download_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
+  "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py"
+}

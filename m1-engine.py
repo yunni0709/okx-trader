@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.13"
+ENGINE_VERSION = "M1-1.14"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -229,7 +229,8 @@ class Engine:
             return rows
         try:
             rows = rank_universe(self.tickers(),
-                                 set(PLANS["nantianmen"]["coins"]))
+                                 set(PLANS["nantianmen"]["coins"])
+                                 | set(self.st.get("untradable_coins", [])))
         except Exception as e:
             self.errors.append({"stage": "scan", "error": str(e)[:120]})
             return rows
@@ -879,9 +880,9 @@ class Engine:
                 opens_h = len([t for t in self.st.get("open_history", {}).get(plan_name, [])
                                if time.time() - t < 3600])
                 old_f = float(rec.get("factor", 1.0))
-                if slots > 0 and opens_h < plan["open_cap_hour"] * 0.3:
+                if slots >= 2:
                     rec["factor"] = max(0.6, old_f * 0.85)
-                elif opens_h >= plan["open_cap_hour"]:
+                elif opens_h >= plan["open_cap_hour"] * 2:
                     rec["factor"] = min(1.6, old_f * 1.15)
                 rec["ts"] = time.time()
                 if rec["factor"] != old_f:
@@ -978,6 +979,13 @@ class Engine:
                         hist.append(time.time())
                 except Exception as e:
                     self.st["cooldown_until"][sig["inst"]] = time.time() + 60
+                    if "51001" in str(e) or "51155" in str(e):
+                        bad = self.st.setdefault("untradable_coins", [])
+                        coin = sig["inst"].split("-")[0]
+                        if coin not in bad:
+                            bad.append(coin)
+                        self.log({"action": "coin_untradable_blacklisted",
+                                  "inst": sig["inst"]})
                     self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
                               "error": str(e)[:150]})
 
@@ -1019,7 +1027,12 @@ class Engine:
         snap = {"round": "M1", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
                 "simulated": True, "dry_run": self.cfg.dry_run,
                 "live_positions": len(live), "tracked_positions": len(self.st["positions"]),
-                "pending_realized": len(self.st["pending_realized"]), "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,
+                "pending_realized": len(self.st["pending_realized"]),
+                "pending_items": [{"inst": q.get("inst"), "plan": q.get("plan"),
+                                   "reason": q.get("reason"),
+                                   "attempts": q.get("attempts", 0),
+                                   "held": bool(q.get("held_alerted"))}
+                                  for q in self.st["pending_realized"][:30]], "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,
                 "plans": plans, "scan_top": self._scan_cache[1][:8],
                 "errors": self.errors[-10:],
                 "recent_actions": self.recent[-20:]}

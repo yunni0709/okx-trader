@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.8"
+ENGINE_VERSION = "M2-2.9"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -48,9 +48,13 @@ PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
 # 赢家放跑：先落袋门槛南10%->18%北12%->20%，回落线放宽(强0.6/0.4->0.45/0.3)，分批比例减小。
 for _pn in PLANS.values():
     _pn["same_dir_cap"] = 0.50
-PLANS["beitianmen"].update(open_cap_hour=10, pocket_quarter_pct=0.15, leverage=25, strong_leverage=25, max_margin=120, add_cap=120, max_positions=5, coins=["NEAR","ENA","LINK","ARB","SUI","PEPE","WIF","FIL","AVAX"])  # M2撤销ETH100x实验,恢复原条件
-PLANS["nantianmen"].update(open_cap_hour=8, pocket_quarter_pct=0.12)
+PLANS["beitianmen"].update(open_cap_hour=24, pocket_quarter_pct=0.15, leverage=25, strong_leverage=25, max_margin=120, add_cap=120, max_positions=5, coins=["NEAR","ENA","LINK","ARB","SUI","PEPE","WIF","FIL","AVAX"])  # M2撤销ETH100x实验,恢复原条件
+PLANS["nantianmen"].update(open_cap_hour=16, pocket_quarter_pct=0.12)
 PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != "UNI"]
+# M2-2.9用户01:15下令再放宽开仓次数:南8->16/北10->24次/时(尝试含失败
+# 计数口径不变)。补仓额度总尝试硬顶沿用cap+4=南20/北28,补仓仍最多
+# 4次/时+分档收紧;同币冷却/4h上限/输家冷却/同向封顶50%不变,防单币
+# 刷仓靠冷却与4h上限,不靠总次数卡死资金滚动。
 # M2-2.7南大币趋势确认槽(用户问南为何无BTC/ETH):旧排除因历史拖累+波动低
 # 对小基数成立——普通仓位下大币15m波动常不够覆盖往返手续费(~0.1%名义)
 # 与硬砍距离,且与山寨同向相关性高=变相集中。但大币趋势最干净、流动性/
@@ -346,7 +350,7 @@ def refill_terms(plan_name, positions_count):
 
 def refill_allowed(plan_name, hist_len, cap, positions_count, refill_hist, score, now=None):
     """M2-2.6空槽补仓额度:令牌桶硬顶防过度交易,补仓额度扩到持仓<5
-    分档收紧(见refill_terms)。不变量:每小时总尝试<=cap+4(南12/北14,
+    分档收紧(见refill_terms)。不变量:每小时总尝试<=cap+4(2.9南20/北28,
     远低于36次/时旧bug),补仓每小时最多4次且仍计入open_history;
     同币冷却/4h上限不变;补仓杠杆封顶+保证金打折,风险<正常仓。"""
     now=now or time.time()

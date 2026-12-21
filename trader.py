@@ -1,3 +1,4 @@
+# S3.11 漏报仓快照估算浮盈(14:54巡检:LINK/OP漏报快照浮盈记0权益少算约45):write_snapshot对live缺失仓用公开价+开仓价估算upl计入权益并标upl_estimated。仅模拟。
 # S3.9 对账/漏报兜底补全:缺失>=10轮keep_tracking分支同样公开价估算触硬砍平仓(S3.8只在<10轮,NEAR missing27没触发)。仅模拟。
 # S3.8 漏报仓兜底(14:24巡检主动发现NEAR漏报浮亏约-34程序无法硬砍):缺失>=3轮用公开价估算浮盈,触硬砍线直接平仓,不等接口恢复。仅模拟。
 # S3.7 根治叠仓(用户批评15分钟冷却太钝):冷却15->2分钟;开仓前单独查该币实际持仓positions?instId,有仓跳过,接口失败宁可不开(fail-closed),不依赖全量持仓列表漏报。平仓后新行情2分钟后可重开。仅模拟。
@@ -33,7 +34,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.10"
+VERSION = "S3.11"
 
 DEFAULTS = {
     "simulated": True,
@@ -404,11 +405,19 @@ def write_snapshot(st, live):
             if meta["plan"] != name:
                 continue
             p = live_by.get(inst, {})
-            upl = float(p.get("upl") or 0); upl_sum += upl
+            upl = float(p.get("upl") or 0); _est = False
+            if not p and meta.get("price") and meta.get("notional"):
+                try:
+                    _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
+                    _px = float(_t[0]["last"]); _en = float(meta["price"])
+                    upl = float(meta["notional"]) * (_px - _en) / _en * (1 if meta["side"] == "long" else -1); _est = True
+                except Exception:
+                    pass
+            upl_sum += upl
             poss.append({"inst": inst, "side": meta["side"], "leverage": meta.get("leverage"),
                          "margin_est": meta.get("margin_est"), "notional": meta.get("notional"),
                          "avg_px": p.get("avgPx"), "mark_px": p.get("markPx"), "upl": round(upl, 4),
-                         "tp": meta.get("tp"), "sl": meta.get("sl"), "opened_at": meta.get("opened_at")})
+                         "tp": meta.get("tp"), "sl": meta.get("sl"), "opened_at": meta.get("opened_at"), "upl_estimated": _est})
         realized = round(float(st.get("realized", {}).get(name, 0.0)), 4)
         equity = round(pc["initial"] + realized + upl_sum, 4)
         plans[name] = {"initial": pc["initial"], "fail_line": pc["fail_line"], "target": pc["target"],

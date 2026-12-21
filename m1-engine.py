@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.10"
+ENGINE_VERSION = "M1-1.11"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -594,7 +594,16 @@ class Engine:
                 live_by.pop(inst, None)
                 continue
             line = min(plan["hard_cut_usdt"], margin * plan["hard_cut_pct"]) if margin else plan["hard_cut_usdt"]
-            if upl <= -line:
+            # 硬砍不变量：线必须在正常噪声之外。南1.8U/33保证金=价格0.16%就砍，
+            # DOT两次开仓28/41秒被噪声硬砍纯送手续费。线抬到保证金12%，
+            # 且开仓120秒内除非浮亏>20%保证金（灾难）不硬砍，给信号验证时间。
+            line = max(line, margin * 0.12) if margin else line
+            try:
+                age_s = time.time() - datetime.datetime.fromisoformat(
+                    meta.get("opened_at") or "").timestamp()
+            except Exception:
+                age_s = 9999
+            if upl <= -line and (age_s >= 120 or upl <= -margin * 0.20):
                 try:
                     self.close_position(inst, meta, "hard_cut", abs(float(p["pos"])))
                 except OkxError as e:

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.1"
+ENGINE_VERSION = "M2-2.2"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -191,6 +191,17 @@ class SafeLedger(Ledger):
                           "fee": round(abs(float(h0.get("fee") or 0)), 4),
                           "funding_fee": round(float(h0.get("fundingFee") or 0), 4),
                           "posId": h0.get("posId"), "match": "full_close_history"})
+                if pnl < 0:  # M2-2.2 pending亏损入账同样登记冷却,全路径一致
+                    _cd = 1800 if plan == "beitianmen" else 600
+                    self.st["cooldown_until"][item["inst"]] = max(
+                        float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + _cd)
+                    _rec = self.st.setdefault("hard_cut_history", {}).get(item["inst"], {})
+                    _streak = int(_rec.get("streak", 0)) + 1 if time.time() - float(_rec.get("last_ts", 0)) <= 4 * 3600 else 1
+                    self.st["hard_cut_history"][item["inst"]] = {
+                        "streak": _streak, "last_ts": time.time(),
+                        "side": _rec.get("side"), "until": time.time() + _cd}
+                    if _streak >= 2:
+                        self.st["cooldown_until"][item["inst"]] = time.time() + 14400
                 self.st["pending_realized"].remove(item); booked += 1
             else:
                 item["attempts"] = int(item.get("attempts") or 0) + 1
@@ -437,18 +448,29 @@ class Engine:
                         continue
             if meta.get("fallback_no_position") and mc[inst] >= MISSING_CONFIRM_ROUNDS:
                 self.confirm_closed(inst, meta, "no_position_51169")
-            elif mc[inst] >= MISSING_CONFIRM_ROUNDS:
-                # 穿 TP/SL 或触硬砍线时兜底平仓以证存续；51169 即转确认平仓
+            elif mc[inst] >= 1:
+                # M2-2.2 unverified风控不变量:漏报第1轮起每轮用公开标记价估算触发
+                # 硬砍/穿TP/SL兜底平仓,估算只触发风控不进权益账本。旧版等missing>=10轮,
+                # NEAR漏报6.5分钟无人管亏72%保证金才入账。线与live硬砍一致(15%保证金)。
                 est = estimate_upl(meta, self.mark_px(inst))
                 plan = PLANS[meta["plan"]]
-                line = min(plan["hard_cut_usdt"],
-                           float(meta.get("margin_est") or 0) * plan["hard_cut_pct"] or plan["hard_cut_usdt"])
+                _mgn = float(meta.get("margin_est") or 0)
+                line = min(plan["hard_cut_usdt"], _mgn * plan["hard_cut_pct"] or plan["hard_cut_usdt"])
+                line = max(line, _mgn * 0.15) if _mgn else line
                 px, entry = self.mark_px(inst), float(meta.get("price") or 0)
                 direction = 1 if meta["side"] == "long" else -1
                 tp = float(meta.get("tp") or 0)
                 tp_crossed = bool(tp and entry and (tp - entry) * direction > 0
                                   and (px - tp) * direction >= 0)
-                if est is not None and (tp_crossed or est <= -line):
+                try:
+                    _age = time.time() - datetime.datetime.fromisoformat(meta.get("opened_at") or "").timestamp()
+                except Exception:
+                    _age = 9999
+                if est is not None and (tp_crossed or (est <= -line and (_age >= 60 or est <= -_mgn * 0.20))):
+                    self.log({"action": "unverified_risk_fallback_close", "inst": inst,
+                              "plan": meta["plan"], "est_upl": round(est, 4),
+                              "line": round(line, 4), "missing_count": mc[inst]})
+                    self.register_hard_cut(inst, meta)
                     try:
                         self.close_position(inst, meta, "missing_fallback")
                         self.confirm_closed(inst, meta, "fallback_close_ok", est)
@@ -506,7 +528,15 @@ class Engine:
             else:
                 self.log({"action": "missing_position_history_already_counted_drop_tracking",
                           "inst": inst, "plan": meta["plan"], "posId": pos_id})
-            self.st["cooldown_until"][inst] = time.time() + 30
+            # M2-2.2 亏损入账登记输家冷却/连亏拉黑,禁止巨亏71秒同币同向重开(NEAR)
+            _pnl = float(h0.get("realizedPnl") or 0)
+            if _pnl < 0:
+                self.register_hard_cut(inst, meta)
+                self.log({"action": "loser_cooldown_registered", "inst": inst,
+                          "plan": meta["plan"], "realized_pnl": _pnl,
+                          "cooldown_until": self.st["cooldown_until"].get(inst)})
+            else:
+                self.st["cooldown_until"][inst] = time.time() + 30
             self.drop_tracking(inst)
 
     def confirm_closed(self, inst, meta, reason, est_pnl=None):
@@ -524,7 +554,8 @@ class Engine:
                           close_sz=float(meta.get("sz") or 0) or None)
         self.log({"action": "position_confirmed_closed", "inst": inst,
                   "plan": meta["plan"], "reason": reason})
-        self.st["cooldown_until"][inst] = time.time() + 30
+        self.st["cooldown_until"][inst] = max(
+            float(self.st["cooldown_until"].get(inst, 0)), time.time() + 30)
         self.drop_tracking(inst)
 
     def drop_tracking(self, inst):
@@ -651,7 +682,7 @@ class Engine:
         if sz < min_sz:
             return False
         plan = PLANS[plan_name]
-        sl_pct = min(max(sig["atr_pct"] * 1.0, 0.0035), 0.7 / leverage)
+        sl_pct = min(max(sig["atr_pct"] * 1.0, 0.0035), 0.25 / leverage)  # M2-2.2 SL损失上限25%保证金(旧0.7/25倍=70%,NEAR-84.75)
         tp_pct = max(sl_pct * 1.8, 0.006, sig["atr_pct"] * plan["tp_atr_mult"])
         tp, sl = rebuild_tp_sl(side, price, tp_pct, sl_pct, tick)
         attach = {"attachAlgoClOrdId": cl_ord_id(plan_name, inst, side + "_tpsl"),
@@ -789,7 +820,11 @@ class Engine:
             if p.get("posId"):
                 meta["pos_id"] = p["posId"]
             _notional=float(p.get("notionalUsd") or 0); _exp=float(meta.get("notional") or 0)
-            if (_exp and _notional > _exp*1.2) or margin > plan["max_margin"]*1.5:
+            # M2-2.2偏离熔断双向:张数与意图偏离>20%即平+拉黑(BCH实际保证金仅意图15%
+            # 未熔断,旧版只查向上>1.2倍)。张数不受价格波动影响,部分落袋已同步缩放meta。
+            _live_sz=abs(float(p.get("pos") or 0)); _meta_sz=float(meta.get("sz") or 0)
+            _sz_dev = bool(_meta_sz and _live_sz and abs(_live_sz-_meta_sz) > _meta_sz*0.2)
+            if _sz_dev or (_exp and _notional > _exp*1.2) or margin > plan["max_margin"]*1.5:
                 # LIT类:实际仓位远超预期立即平仓+拉黑,防合约乘数误读爆仓
                 try:
                     self.close_position(inst, meta, "margin_deviation_abort", abs(float(p["pos"])))
@@ -964,6 +999,9 @@ class Engine:
             return False
         _pfee,_psrc=self._fee_with_source(inst, meta.get("margin_est"), meta.get("leverage"))
         meta["sz"] = round(sz - close_sz, 8)
+        _ratio = meta["sz"] / sz if sz else 1
+        meta["notional"] = round(float(meta.get("notional") or 0) * _ratio, 2)
+        meta["margin_est"] = round(float(meta.get("margin_est") or 0) * _ratio, 2)
         meta["last_pocket_ts"] = time.time()
         # M1-1.1：部分落袋不排 pending（旧逻辑错配历史入账）；全平后一次入账
         self.log({"action": reason, "inst": inst, "plan": meta["plan"],

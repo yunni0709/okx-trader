@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.16"
+ENGINE_VERSION = "M1-1.17"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -233,6 +233,25 @@ class Engine:
             return True
         return False
 
+    def simulated_coins(self):
+        """模拟盘可交易合约集（带模拟头请求 instruments），缓存进 state。
+        扫盘先交集，避免候选全是模拟盘不存在的币吃周期。"""
+        cached = self.st.get("simulated_coins")
+        if cached:
+            return set(cached)
+        try:
+            rows = self.client.request(
+                "GET", "/api/v5/public/instruments?instType=SWAP", private=True)
+            coins = sorted({r["instId"].split("-")[0] for r in rows
+                            if r.get("instId", "").endswith("-USDT-SWAP")})
+            if coins:
+                self.st["simulated_coins"] = coins
+                self.log({"action": "simulated_coins_loaded", "count": len(coins)})
+                return set(coins)
+        except Exception as e:
+            self.log({"action": "simulated_coins_failed", "error": str(e)[:120]})
+        return None
+
     def scan_universe(self):
         at, rows = self._scan_cache
         if rows and time.time() - at < 8:
@@ -241,6 +260,9 @@ class Engine:
             rows = rank_universe(self.tickers(),
                                  set(PLANS["nantianmen"]["coins"])
                                  | set(self.st.get("untradable_coins", [])))
+            sim = self.simulated_coins()
+            if sim:
+                rows = [r for r in rows if r["coin"] in sim]
         except Exception as e:
             self.errors.append({"stage": "scan", "error": str(e)[:120]})
             return rows

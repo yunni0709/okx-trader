@@ -1,3 +1,4 @@
+# S3.4 北上限放宽10->14次/小时(数据:北空仓约40分钟,上限计数含NEAR叠仓bug的重复开仓,卡住正常开仓;南6次不变)。仅模拟。
 # S3.3 多周期K线(用户2026-12-21要求):日K定大方向/1H定趋势/30m定结构/1m定入场时机,加权进score(日*1.5+1H*2+30m*1.5+1m动量*1.0),大周期缓存5分钟防接口过载,mtf_align记录三周期同向数。仅模拟。
 # S3.2 紧急修NEAR叠仓复发(12:30-12:53每约90秒重开100保证金):持仓接口漏报3轮即删跟踪且无历史候选也删,导致重开叠加。改:连续10轮缺失才确认;无positions-history候选不删跟踪(上限30轮);缺失确认平仓后该币冷却10分钟防重开。仅模拟。
 # S3.1 交易次数上限(手续费复盘:南345开仓名义28.9万=本金1900倍,费用吞噬毛利):滚动1小时开仓上限南6次(20点发力期10次)/北10次,达上限本轮停开只管理持仓。仅模拟。
@@ -27,7 +28,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.3"
+VERSION = "S3.4"
 
 DEFAULTS = {
     "simulated": True,
@@ -95,7 +96,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.3"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.4"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -931,7 +932,7 @@ def scan_once():
         slot = 0
         _now_ts = time.time(); _hist = [t for t in st.setdefault("open_history", {}).get(plan_name, []) if _now_ts - t < 3600]
         st["open_history"][plan_name] = _hist
-        _cap_n = (10 if datetime.datetime.now().hour >= 20 else 6) if plan_name == "nantianmen" else 10
+        _cap_n = (10 if datetime.datetime.now().hour >= 20 else 6) if plan_name == "nantianmen" else 14
         if len(_hist) >= _cap_n:
             log({"action": "open_rate_cap", "plan": plan_name, "opens_last_hour": len(_hist), "cap": _cap_n}); queue = []
         while slot < len(margins) and queue:
@@ -990,13 +991,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.3"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.4"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.3"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.4"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

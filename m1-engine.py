@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.24"
+ENGINE_VERSION = "M1-1.25"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -61,10 +61,10 @@ def rank_universe(tickers, exclude_coins):
             spread = (float(r["askPx"]) - float(r["bidPx"])) / last * 10000
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             continue
-        if last <= 0 or op <= 0 or vol < 30_000_000 or spread >= 8:
+        if last <= 0 or op <= 0 or vol < 20_000_000 or spread >= 8:
             continue
         chg = last / op - 1
-        if not 0.015 <= abs(chg) <= 0.25:
+        if not 0.01 <= abs(chg) <= 0.25:
             continue
         import math
         rows.append({"coin": coin, "chg24h": round(chg, 4),
@@ -917,7 +917,8 @@ class Engine:
             slots = plan["max_positions"] - len(held)
             scan = self.scan_universe()
             if plan_name == "beitianmen" and scan:
-                plan_coins = [r["coin"] for r in scan[:8]]
+                plan_coins = [r["coin"] for r in scan[:14]] + [
+                    c for c in plan["coins"] if c not in [r["coin"] for r in scan[:14]]]
             elif plan_name == "nantianmen":
                 opp = [r["coin"] for r in scan[:3] if abs(r["chg24h"]) >= 0.04]
                 plan_coins = list(plan["coins"]) + [c for c in opp

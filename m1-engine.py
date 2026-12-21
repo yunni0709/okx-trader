@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.6"
+ENGINE_VERSION = "M2-2.7"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -51,6 +51,16 @@ for _pn in PLANS.values():
 PLANS["beitianmen"].update(open_cap_hour=10, pocket_quarter_pct=0.15, leverage=25, strong_leverage=25, max_margin=120, add_cap=120, max_positions=5, coins=["NEAR","ENA","LINK","ARB","SUI","PEPE","WIF","FIL","AVAX"])  # M2撤销ETH100x实验,恢复原条件
 PLANS["nantianmen"].update(open_cap_hour=8, pocket_quarter_pct=0.12)
 PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != "UNI"]
+# M2-2.7南大币趋势确认槽(用户问南为何无BTC/ETH):旧排除因历史拖累+波动低
+# 对小基数成立——普通仓位下大币15m波动常不够覆盖往返手续费(~0.1%名义)
+# 与硬砍距离,且与山寨同向相关性高=变相集中。但大币趋势最干净、流动性/
+# 价差/合约规格最稳,强趋势时是南仓最好的方向确认。故有条件加入而非
+# 普通扩池:见major_south_ok/caps——强信号+1H/30m同向+ATR够、最多1个
+# 大币仓、杠杆封顶35、保证金<=25/名义<=700(普通帽1400之半)。
+# 北扫盘继续排除BTC/ETH(STOCK_TOKENS+南池双排除),南北互斥不变。
+MAJOR_COINS = {"BTC", "ETH"}
+PLANS["nantianmen"]["coins"] += ["BTC", "ETH"]
+NAN_COINS.update(MAJOR_COINS)
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
 # 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
@@ -270,6 +280,33 @@ def leverage_tier(plan_name, sig):
     if atr > 0.02: idx = max(0, idx-2); why += ";ATR>2%降两档"
     elif atr > 0.012: idx = max(0, idx-1); why += ";ATR>1.2%降一档"
     return tiers[idx], f"{why};atr={atr:.4f}"
+
+
+def major_south_ok(sig, held_major_count):
+    """M2-2.7南大币槽门槛(纯函数可测):BTC/ETH只做强趋势确认仓。
+    不变量:①最多1个大币仓(BTC/ETH二选一,防beta双倍集中);
+    ②|score|>=0.006强信号线,弱/中等信号不开(波动低拖累小基数);
+    ③1H与30m多周期与方向同号(趋势确认,非1m噪声);
+    ④ATR>=0.12%:波动太低时往返手续费0.1%名义吃掉全部预期。"""
+    coin = str(sig.get("inst") or "").split("-")[0]
+    if coin not in MAJOR_COINS:
+        return True
+    if held_major_count >= 1:
+        return False
+    if abs(float(sig.get("score") or 0)) < 0.006:
+        return False
+    mtf = sig.get("mtf") or {}
+    sign = 1 if sig.get("side") == "long" else -1
+    if sign * float(mtf.get("1h") or 0) <= 0 or sign * float(mtf.get("30m") or 0) <= 0:
+        return False
+    return float(sig.get("atr_pct") or 0) >= 0.0012
+
+def major_south_caps(sig):
+    """大币仓风险帽:(杠杆封顶,保证金上限,名义上限);非大币返回None。
+    杠杆封顶35不用50档:大币波动低靠高杠杆凑收益=把硬砍距离压到
+    噪声内;名义700为南普通帽1400之半,保证金25<普通40。"""
+    coin = str(sig.get("inst") or "").split("-")[0]
+    return (35, 25.0, 700.0) if coin in MAJOR_COINS else None
 
 
 def crash_de_risk_candidates(rows):
@@ -1082,7 +1119,8 @@ class Engine:
             # 强势加仓：浮盈>10%保证金+强趋势，加 50% 一次，不加亏损仓
             if (margin >= 5 and upl > margin * 0.10 and mode == "strong"
                     and not self.st["add_done"].get(inst)
-                    and margin * 1.5 <= plan["add_cap"]):
+                    and margin * 1.5 <= (25.0 if (meta["plan"] == "nantianmen"
+                        and inst.split("-")[0] in MAJOR_COINS) else plan["add_cap"])):
                 add_margin = margin * 0.5
                 price = self.mark_px(inst) or meta["price"]
                 spec = self.instrument(inst)
@@ -1360,6 +1398,12 @@ class Engine:
                 self.errors.append({"inst": inst, "error": str(e)[:120]}); return
             if abs(sig["score"]) < min_score:
                 continue
+            if plan_name == "nantianmen" and coin in MAJOR_COINS:
+                _held_major = sum(1 for _i, _m in self.st["positions"].items()
+                                  if _m["plan"] == "nantianmen"
+                                  and _i.split("-")[0] in MAJOR_COINS)
+                if not major_south_ok(sig, _held_major):
+                    continue  # 大币弱信号/逆周期/已有大币仓:不开,防拖累与集中
             if abs(sig["score"]) < 0.01:
                 seen = self.st.setdefault("signal_seen", {})
                 prev = seen.get(inst) or {}
@@ -1402,6 +1446,15 @@ class Engine:
         if _held_side:
             cands=[c for c in cands
                    if _held_side.get(c["side"],0) < budget_total*plan["same_dir_cap"]]
+        if plan_name == "nantianmen":
+            _seen_major = False; _dedup = []
+            for _c in cands:
+                if _c["inst"].split("-")[0] in MAJOR_COINS:
+                    if _seen_major:
+                        continue  # BTC/ETH同轮只取评分高者,最多1个大币仓
+                    _seen_major = True
+                _dedup.append(_c)
+            cands = _dedup
         chosen = cands[:slots]
         if not chosen:
             # 闲置可审计:空槽>=2且无候选时5分钟一条诊断,分清门槛/同向/冷却
@@ -1474,6 +1527,10 @@ class Engine:
                 _terms = refill_terms(plan_name, _pos_n)
                 lev = min(lev, _terms[1]); _refill_factor = _terms[2]
                 lev_why += f";空槽补仓降杠杆档(持仓{_pos_n},保证金x{_refill_factor})"
+            _major_caps = major_south_caps(sig) if plan_name == "nantianmen" else None
+            if _major_caps:
+                lev = min(lev, _major_caps[0])
+                lev_why += ";大币趋势确认仓封顶35倍"
             sig = dict(sig); sig["leverage_tier_why"] = lev_why
             margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
             if _refill:
@@ -1483,9 +1540,13 @@ class Engine:
             # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
             margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * _refill_factor)
             margin = min(margin, plan["max_margin"])
+            if _major_caps:
+                margin = min(margin, _major_caps[1])  # 大币保证金<=25
             # M2-2.3风险预算恒定:名义帽=max_margin*基准杠杆(南1400/北3000),
             # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大
             _notional_cap = plan["max_margin"] * plan["leverage"]
+            if _major_caps:
+                _notional_cap = min(_notional_cap, _major_caps[2])  # 大币名义<=700
             margin = min(margin, _notional_cap / lev)
             min_margin = 20 if plan_name == "beitianmen" else 5
             if margin < min_margin:

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.11"
+ENGINE_VERSION = "M2-2.12"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -279,11 +279,30 @@ def cooldown_tier_s(plan, pnl=None):
         return 300 if plan == "beitianmen" else 120
     return 1800 if plan == "beitianmen" else 600
 
-def strong_cooldown_exempt(score, slots, streak):
-    """强信号冷却豁免小仓:空槽>=3且|score|>=0.01且非连砍>=2。
-    拉黑/4h上限/pending不豁免(调用方顺序保证);豁免仓size_factor
-    x0.25叠加闲置margin x0.5=小仓试探,输家不放大。"""
-    return slots >= 3 and abs(float(score or 0)) >= 0.01 and int(streak or 0) < 2
+def strong_cooldown_exempt(score, slots, streak, plan=None):
+    """强信号冷却豁免小仓:空槽>=3且非连砍>=2。M2-2.12南仓
+    门槛0.01->0.006与强信号/idle_strong/major_gate同线(04:04南
+    0/5闲置63分钟,0.006-0.01中强信号全被冷却挡,豁免形同虚设);
+    北基数大保持0.01。拉黑/pending/spec/held/reopen不豁免(调用方
+    顺序保证);豁免仓size_factor x0.25叠加闲置margin x0.5小仓。"""
+    threshold = 0.006 if plan == "nantianmen" else 0.01
+    return slots >= 3 and abs(float(score or 0)) >= threshold and int(streak or 0) < 2
+
+def coin_4h_cap_exempt(score, slots, streak, plan=None):
+    """M2-2.12南4h同币上限豁免小仓(04:04南17候选4个coin_4h_cap3):
+    旧顺序上限在取信号前拦截,强信号也无从豁免。仅南+空槽>=3+
+    |score|>=0.006+非连砍>=2可穿,仓位与冷却豁免共用x0.25不叠乘
+    (防粉尘仓);拉黑/pending/spec/held/reopen仍全挡,输家不放大。"""
+    return (plan == "nantianmen" and slots >= 3
+            and abs(float(score or 0)) >= 0.006 and int(streak or 0) < 2)
+
+def south_opportunity_coins(scan, slots):
+    """M2-2.12南候选扩容:空槽>=3时机会槽扫盘前6->前12、|24h|
+    3%->2%(04:04固定池被冷却/拉黑/4h上限吃光,机会槽太窄补不上);
+    空槽<3保持前6/3%,满仓轮动口径不变,不抢北仓正常候选。"""
+    n, chg_min = (12, 0.02) if slots >= 3 else (6, 0.03)
+    return [r["coin"] for r in (scan or [])[:n]
+            if abs(float(r.get("chg24h") or 0)) >= chg_min]
 
 def _register_rotate_cooldown(st, inst, plan, side=None,
                               reason="weak_rotate", now=None, pnl=None):
@@ -1590,6 +1609,8 @@ class Engine:
                 "leverage_tier_why": sig.get("leverage_tier_why"), "tp": tp, "sl": sl,
                 "score": round(float(sig.get("score") or 0), 5), "mtf": sig.get("mtf"),
                 "gate_why": sig.get("gate_why"), "fee": _fee, "fee_source": _src}
+        if sig.get("cooldown_exempt"): _row["cooldown_exempt"] = True
+        if sig.get("coin_4h_cap_exempt"): _row["coin_4h_cap_exempt"] = True
         if _rej:
             _row["fee_magnitude_rejected"] = True
         self.log(_row)
@@ -2158,7 +2179,7 @@ class Engine:
             plan_coins = [r["coin"] for r in scan[:_idle_scan_n]] + [
                 c for c in plan["coins"] if c not in [r["coin"] for r in scan[:_idle_scan_n]]]
         elif plan_name == "nantianmen":
-            opp = [r["coin"] for r in scan[:6] if abs(r["chg24h"]) >= 0.03]  # M2-2.10南机会槽3->6
+            opp = south_opportunity_coins(scan, slots)  # M2-2.12空槽>=3前12/2%
             plan_coins = list(plan["coins"]) + [c for c in opp
                                                 if c not in plan["coins"]]
             if slots <= 0 and opp:
@@ -2224,15 +2245,24 @@ class Engine:
                 _rej[coin]="reopen_interval"; continue
             coin_opens = [t for t in self.st.get("coin_open_ts", {}).get(inst, [])
                           if time.time() - t < 4 * 3600]
-            if len(coin_opens) >= 3:
-                _rej[coin]="coin_4h_cap3"; continue
+            _cap_hit = len(coin_opens) >= 3
             rec = self.st["hard_cut_history"].get(inst, {})
             try:
                 sig = self.signal(inst)
             except Exception as e:
-                self.errors.append({"inst": inst, "error": str(e)[:120]}); return
+                self.errors.append({"inst": inst, "error": str(e)[:120]})
+                if _cap_hit:
+                    # 豁免探针失败只跳过该币,不连带整轮开仓停摆
+                    _rej[coin]="coin_4h_cap3_signal_error"; continue
+                return
+            # M2-2.12:4h上限移到取信号后判豁免(旧顺序强信号也穿不过);
+            # 拉黑/pending/spec/held/reopen仍在信号前全挡,不豁免。
+            _cap_exempt = _cap_hit and coin_4h_cap_exempt(
+                sig["score"], slots, rec.get("streak", 0), plan_name)
+            if _cap_hit and not _cap_exempt:
+                _rej[coin]="coin_4h_cap3"; continue
             _cd_exempt = _in_cd and strong_cooldown_exempt(
-                sig["score"], slots, rec.get("streak", 0))
+                sig["score"], slots, rec.get("streak", 0), plan_name)
             if _in_cd and not _cd_exempt:
                 _rej[coin]="cooldown"; continue
             if abs(sig["score"]) < min_score and not idle_strong_ok(sig["score"], slots, min_score):
@@ -2259,8 +2289,11 @@ class Engine:
                     and rec.get("side") == sig["side"]):
                 _rej[coin]="hard_cut_same_side_cooldown"; continue    # 硬砍同向冷却（反向可开）
             sig = dict(sig); sig["size_factor"] = 1.0
-            if _cd_exempt:
-                sig["size_factor"] *= 0.25; sig["cooldown_exempt"] = True
+            if _cd_exempt or _cap_exempt:
+                # 双豁免共用x0.25不叠乘,防保证金粉尘化被min_margin挡回
+                sig["size_factor"] *= 0.25
+                if _cd_exempt: sig["cooldown_exempt"] = True
+                if _cap_exempt: sig["coin_4h_cap_exempt"] = True
             if int(rec.get("streak", 0)) >= 2 and \
                     time.time() - float(rec.get("last_ts", 0)) <= 4 * 3600:
                 sig["size_factor"] *= 0.5     # 连砍减半
@@ -2305,7 +2338,7 @@ class Engine:
                           "budget_total": round(budget_total, 1),
                           "min_score": round(min_score, 6),
                           "fee_tier": _fee_info["tier"], "scan_n": _idle_scan_n,
-                          "scan_top": [r["coin"] for r in scan[:8]],
+                          "scan_top": [r["coin"] for r in scan[:12]],
                           "reject_reasons": _rej})
             return
         weights = WEIGHTS[:len(chosen)]

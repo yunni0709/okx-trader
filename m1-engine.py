@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.1"
+ENGINE_VERSION = "M1-1.2"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -288,7 +288,7 @@ class Engine:
             else:
                 self.log({"action": "missing_position_history_already_counted_drop_tracking",
                           "inst": inst, "plan": meta["plan"], "posId": pos_id})
-            self.st["cooldown_until"][inst] = time.time() + 600
+            self.st["cooldown_until"][inst] = time.time() + 120
             self.drop_tracking(inst)
 
     def confirm_closed(self, inst, meta, reason, est_pnl=None):
@@ -297,7 +297,7 @@ class Engine:
                           close_sz=float(meta.get("sz") or 0) or None)
         self.log({"action": "position_confirmed_closed", "inst": inst,
                   "plan": meta["plan"], "reason": reason})
-        self.st["cooldown_until"][inst] = time.time() + 600
+        self.st["cooldown_until"][inst] = time.time() + 120
         self.drop_tracking(inst)
 
     def drop_tracking(self, inst):

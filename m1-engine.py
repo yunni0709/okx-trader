@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.9"
+ENGINE_VERSION = "M2-2.10"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -71,7 +71,7 @@ for _pn in PLANS.values():
 PLANS["beitianmen"].update(open_cap_hour=24, pocket_quarter_pct=0.15, leverage=25, strong_leverage=25, max_margin=120, add_cap=120, max_positions=5, coins=["NEAR","ENA","LINK","ARB","SUI","PEPE","WIF","FIL","AVAX"])  # M2撤销ETH100x实验,恢复原条件
 PLANS["nantianmen"].update(open_cap_hour=16, pocket_quarter_pct=0.12)
 PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != "UNI"]
-# M2-2.9用户01:15下令再放宽开仓次数:南8->16/北10->24次/时(尝试含失败
+# M2-2.10用户01:15下令再放宽开仓次数:南8->16/北10->24次/时(尝试含失败
 # 计数口径不变)。补仓额度总尝试硬顶沿用cap+4=南20/北28,补仓仍最多
 # 4次/时+分档收紧;同币冷却/4h上限/输家冷却/同向封顶50%不变,防单币
 # 刷仓靠冷却与4h上限,不靠总次数卡死资金滚动。
@@ -122,7 +122,7 @@ def rank_universe(tickers, exclude_coins):
                      "vol_m": round(vol / 1e6, 1),
                      "scan_score": round(abs(chg) * math.log10(vol / 1e6), 4)})
     rows.sort(key=lambda x: -x["scan_score"])
-    return rows[:24]  # M2-2.6:闲置时北候选池扩到24(见fee_idle_terms),平时仍取14
+    return rows[:36]  # M2-2.10:03:34全空候选被冷却吃光,北池24->36
 
 def _iso_ms(value):
     try:
@@ -271,14 +271,28 @@ def _book_fee_delta(st, plan, inst, hist_fee):
 # 全路径单调max,任何短冷却不得缩短已有长冷却。
 ROTATE_REASONS = ("weak_rotate", "south_opportunity_rotate")
 
+def cooldown_tier_s(plan, pnl=None):
+    """M2-2.10冷却分级(03:34南北全空33/25分钟,候选14中10冷却):
+    盈利轮动短冷却北300/南120(防38秒重开磨损已够,旧1800/600把池
+    吃光);亏损/未知保持北1800/南600,连砍>=2拉黑4h不变。"""
+    if pnl is not None and float(pnl) > 0:
+        return 300 if plan == "beitianmen" else 120
+    return 1800 if plan == "beitianmen" else 600
+
+def strong_cooldown_exempt(score, slots, streak):
+    """强信号冷却豁免小仓:空槽>=3且|score|>=0.01且非连砍>=2。
+    拉黑/4h上限/pending不豁免(调用方顺序保证);豁免仓size_factor
+    x0.25叠加闲置margin x0.5=小仓试探,输家不放大。"""
+    return slots >= 3 and abs(float(score or 0)) >= 0.01 and int(streak or 0) < 2
+
 def _register_rotate_cooldown(st, inst, plan, side=None,
-                              reason="weak_rotate", now=None):
+                              reason="weak_rotate", now=None, pnl=None):
     now = now or time.time()
-    cd = 1800 if plan == "beitianmen" else 600
+    cd = cooldown_tier_s(plan, pnl)
     until = now + cd
     st.setdefault("rotate_cooldown_history", {})[inst] = {
         "last_ts": now, "plan": plan, "side": side,
-        "reason": reason, "until": until}
+        "reason": reason, "until": until, "cd_s": cd, "pnl": pnl}
     cds = st.setdefault("cooldown_until", {})
     cds[inst] = max(float(cds.get(inst, 0)), until)
     return cds[inst]
@@ -378,7 +392,8 @@ class SafeLedger(Ledger):
                         float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + _cd)
                 elif item.get("reason") in ROTATE_REASONS:
                     _register_rotate_cooldown(self.st, item["inst"],
-                        item.get("plan"), None, item.get("reason"))
+                        item.get("plan"), None, item.get("reason"),
+                        pnl=float(_h[0].get("realizedPnl") or 0) if _h else None)
                 continue
             opened_ms = _iso_ms(item.get("opened_at"))
             queued_ms = _iso_ms(item.get("queued_at"))
@@ -445,7 +460,8 @@ class SafeLedger(Ledger):
                     # 盈利轮动入账登记冷却(平仓瞬间已登记则单调延长;
                     # 旧版pending/状态丢失时此为最后防线)
                     _register_rotate_cooldown(self.st, item["inst"],
-                        item.get("plan"), None, item.get("reason"))
+                        item.get("plan"), None, item.get("reason"),
+                        pnl=float(_h[0].get("realizedPnl") or 0) if _h else None)
                 self.st["pending_realized"].remove(item); booked += 1
             else:
                 item["attempts"] = int(item.get("attempts") or 0) + 1
@@ -678,18 +694,18 @@ def fee_idle_terms(tier, slots):
     保证金x0.5小仓部署(单笔往返费减半,资金滚动不停)。返回
     (scan_n,waive_seen_score_or_None,margin_factor)。"""
     if slots >= 3:
-        # M2-2.9:全空/多槽闲置不分tier:扩池+强信号免二次确认+小仓x0.5
-        return 24, 0.006, 0.5
+        # M2-2.10:全空/多槽闲置不分tier:扩池+强信号免二次确认+小仓x0.5
+        return 36, 0.006, 0.5
     return 14, None, 1.0
 
 def idle_strong_ok(score, slots, min_score):
-    # M2-2.9闲置强信号小仓:空槽>=3时|score|>=0.006不被fee_mult
+    # M2-2.10闲置强信号小仓:空槽>=3时|score|>=0.006不被fee_mult
     # 抬高的min_score挡住(03:14南北全空fee_tier2 min_score被x2.25);
     # 弱信号地板0.0025/strategy_gate不变,保证金x0.5见fee_idle_terms。
     return slots >= 3 and abs(float(score or 0)) >= 0.006
 
 def restore_recent_actions(log_path, limit=200):
-    # M2-2.9动作日志持久化:recent原仅内存30条,升版重启即丢
+    # M2-2.10动作日志持久化:recent原仅内存30条,升版重启即丢
     # (AAVE平仓/入账行03:07-03:09重启窗口丢失,账本增量-5.7381
     # 无明细承接)。jsonl本就落盘,启动时尾读恢复,不重放log()
     # 防费用/毛利事件重复计数。坏行跳过,文件不存在返回[]。
@@ -743,7 +759,7 @@ def migrate_loser_cooldowns(st, now=None):
             last = float(rec.get("last_ts") or 0)
             if not last:
                 continue
-            cd = 1800 if rec.get("plan") == "beitianmen" else 600
+            cd = int(rec.get("cd_s") or (1800 if rec.get("plan") == "beitianmen" else 600))
             target = max(float(rec.get("until") or 0), last + cd)
             if target > now:
                 cur = float(st.setdefault("cooldown_until", {}).get(inst, 0))
@@ -1894,7 +1910,7 @@ class Engine:
                             # M2-2.3:盈利轮动同样冷却(01:44 LINK +0.66后
                             # 38秒重开往返费>盈利),不论盈亏平仓瞬间登记
                             self.register_rotate_cooldown(inst, meta,
-                                                          "weak_rotate")
+                                                          "weak_rotate", pnl=upl)
                             self.ledger.queue(inst, meta, est_pnl=upl)
                             self.drop_tracking(inst); live_by.pop(inst, None)
                         except Exception as e:
@@ -2035,12 +2051,12 @@ class Engine:
             "plan": meta["plan"], "until": now + _cd}
         self.st["cooldown_until"][inst] = max(float(self.st["cooldown_until"].get(inst,0)), now+_cd)
 
-    def register_rotate_cooldown(self, inst, meta, reason="weak_rotate"):
+    def register_rotate_cooldown(self, inst, meta, reason="weak_rotate", pnl=None):
         until = _register_rotate_cooldown(
-            self.st, inst, meta.get("plan"), meta.get("side"), reason)
+            self.st, inst, meta.get("plan"), meta.get("side"), reason, pnl=pnl)
         self.log({"action": "rotate_cooldown_registered", "inst": inst,
-                  "plan": meta.get("plan"), "reason": reason,
-                  "cooldown_s": 1800 if meta.get("plan") == "beitianmen" else 600,
+                  "plan": meta.get("plan"), "reason": reason, "pnl": pnl,
+                  "cooldown_s": cooldown_tier_s(meta.get("plan"), pnl),
                   "cooldown_until": until})
         return until
 
@@ -2098,7 +2114,7 @@ class Engine:
                                     "south_opportunity_rotate")
                 # M2-2.3:南轮动同理登记600s冷却,防腾位币立即被重选
                 self.register_rotate_cooldown(inst, _meta,
-                                              "south_opportunity_rotate")
+                                              "south_opportunity_rotate", pnl=weak[1])
             except Exception as e:
                 self.errors.append({"inst": inst, "error": str(e)[:120]})
 
@@ -2142,7 +2158,7 @@ class Engine:
             plan_coins = [r["coin"] for r in scan[:_idle_scan_n]] + [
                 c for c in plan["coins"] if c not in [r["coin"] for r in scan[:_idle_scan_n]]]
         elif plan_name == "nantianmen":
-            opp = [r["coin"] for r in scan[:3] if abs(r["chg24h"]) >= 0.04]
+            opp = [r["coin"] for r in scan[:6] if abs(r["chg24h"]) >= 0.03]  # M2-2.10南机会槽3->6
             plan_coins = list(plan["coins"]) + [c for c in opp
                                                 if c not in plan["coins"]]
             if slots <= 0 and opp:
@@ -2189,7 +2205,7 @@ class Engine:
         min_score*= _fee_mult
         min_score=max(min_score,0.0025)  # M2-2.4弱信号地板:空槽/adapt放松不得低于中等线
         cands = []
-        _rej = {}  # M2-2.9逐币过滤原因diag
+        _rej = {}  # M2-2.10逐币过滤原因diag
         # 候选必须用上面算出的动态 plan_coins（北扫盘top8/南固定池+机会币），
         # 遍历固定池等于动态扫盘从未生效。
         for coin in plan_coins:
@@ -2200,8 +2216,7 @@ class Engine:
                 _rej[coin]="blacklisted"; continue  # M2-2.6固定池/兜底池同样挡拉黑(旧版只挡扫盘)
             if not self._spec_ok(inst, plan_name):
                 _rej[coin]="spec_bad"; continue  # M2-2.7合约校验前置,不占信号/尝试计数
-            if time.time() < self.st["cooldown_until"].get(inst, 0):
-                _rej[coin]="cooldown"; continue
+            _in_cd = time.time() < self.st["cooldown_until"].get(inst, 0)
             if any(q.get("inst") == inst for q in self.st.get("pending_realized") or []):
                 _rej[coin]="pending_unreconciled"; continue  # M2-2.1:同币pending未对账禁止重开(防44秒重开)
             last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
@@ -2216,6 +2231,10 @@ class Engine:
                 sig = self.signal(inst)
             except Exception as e:
                 self.errors.append({"inst": inst, "error": str(e)[:120]}); return
+            _cd_exempt = _in_cd and strong_cooldown_exempt(
+                sig["score"], slots, rec.get("streak", 0))
+            if _in_cd and not _cd_exempt:
+                _rej[coin]="cooldown"; continue
             if abs(sig["score"]) < min_score and not idle_strong_ok(sig["score"], slots, min_score):
                 _rej[coin]=f"score_{sig['score']:.5f}<min_{min_score:.5f}"; continue
             if plan_name == "nantianmen" and coin in MAJOR_COINS:
@@ -2236,10 +2255,12 @@ class Engine:
             if plan_name == "beitianmen" and (sig["vol_quote_20h"] < 5_000_000
                                               or sig["atr_pct"] > 0.02):
                 _rej[coin]="liquidity_or_atr"; continue    # 北小币流动性过滤
-            if (time.time() < float(rec.get("until", 0))
+            if (not _cd_exempt and time.time() < float(rec.get("until", 0))
                     and rec.get("side") == sig["side"]):
                 _rej[coin]="hard_cut_same_side_cooldown"; continue    # 硬砍同向冷却（反向可开）
             sig = dict(sig); sig["size_factor"] = 1.0
+            if _cd_exempt:
+                sig["size_factor"] *= 0.25; sig["cooldown_exempt"] = True
             if int(rec.get("streak", 0)) >= 2 and \
                     time.time() - float(rec.get("last_ts", 0)) <= 4 * 3600:
                 sig["size_factor"] *= 0.5     # 连砍减半

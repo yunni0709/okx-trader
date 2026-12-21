@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.5"
+ENGINE_VERSION = "M2-2.6"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -111,7 +111,7 @@ def rank_universe(tickers, exclude_coins):
                      "vol_m": round(vol / 1e6, 1),
                      "scan_score": round(abs(chg) * math.log10(vol / 1e6), 4)})
     rows.sort(key=lambda x: -x["scan_score"])
-    return rows[:14]
+    return rows[:24]  # M2-2.6:闲置时北候选池扩到24(见fee_idle_terms),平时仍取14
 
 def _iso_ms(value):
     try:
@@ -608,6 +608,42 @@ def fee_throttle_next(plan_name, cur_tier, changed_ts, fee_1h, equity, gross_1h,
         return cur,ratio,gross_ratio
     return cur-1,ratio,gross_ratio
 
+def deviation_action(age_s, live_sz, meta_sz, notional, expected, margin, max_margin):
+    """M2-2.6名义偏离作用域(纯函数):02:24巡检2.5熔断误杀存量仓
+    XRP(实际名义105/期望316)+SOL(23/201)——都是向下偏离(实际比
+    意图小,部分落袋/TP部分成交/meta未同步),敞口更小不是爆仓风险,
+    整仓abort+拉黑纯送往返费。根源:熔断不分新开/存量、不分上下。
+    不变量:①向下偏离(sz或名义<意图80%)永不abort,只报警+以live
+    为准重同步meta;②存量仓(age>180s或age未知)向上偏离也只报警
+    +重同步,硬砍/止损按真实margin继续管,不因口径不一致平仓;
+    ③仅新开仓180s内向上偏离(sz/名义>意图120%或margin>上限1.5倍,
+    LIT合约乘数类)才abort+拉黑。返回(action,why),action in
+    ok/resync/abort。"""
+    up = bool((meta_sz and live_sz and live_sz > meta_sz*1.2)
+              or (expected and notional > expected*1.2)
+              or (max_margin and margin > max_margin*1.5))
+    down = bool((meta_sz and live_sz and live_sz < meta_sz*0.8)
+                or (expected and notional and notional < expected*0.8))
+    if up and age_s is not None and age_s <= 180:
+        return "abort", "new_position_upward_deviation"
+    if up:
+        return "resync", "stock_upward_deviation_alarm_only"
+    if down:
+        return "resync", "downward_deviation_resync"
+    return "ok", ""
+
+def fee_idle_terms(tier, slots):
+    """M2-2.6闲置与fee tier2平衡(纯函数):02:24北1/5仓4槽闲置,
+    tier2上限北10未吃满(开仓6/10),闲置非次数闸,是候选池窄
+    (scan14)+强信号也要signal_seen二次确认。tier2不放松弱信号
+    地板0.0025(2.4数据弱信号全亏)也不抬次数顶(费占比7.4%/3%),
+    改:空槽>=3时北候选池14->24、score>=0.006强信号免二次确认、
+    保证金x0.5小仓部署(单笔往返费减半,资金滚动不停)。返回
+    (scan_n,waive_seen_score_or_None,margin_factor)。"""
+    if int(tier or 0) >= 2 and slots >= 3:
+        return 24, 0.006, 0.5
+    return 14, None, 1.0
+
 
 def migrate_loser_cooldowns(st, now=None):
     """M2-2.4输家冷却迁移(纯函数可测):2.2前重启钳制把cooldown_until清到
@@ -654,6 +690,21 @@ def migrate_loser_cooldowns(st, now=None):
     return st
 
 
+def migrate_deviation_blacklist(st):
+    """M2-2.6一次性迁移:02:15 XRP/02:18 SOL被存量向下偏离误杀并写进
+    永久untradable_coins,两币事前均正常持仓交易、非不可交易。移出
+    永久名单改4h限时拉黑(deviation_blacklist_until),到期可重开;
+    SNXX/TON/UNI/LIT等真不可交易/爆仓币不在迁移名单,不受影响。"""
+    if st.get("deviation_blacklist_migrated"):
+        return []
+    bad = st.setdefault("untradable_coins", [])
+    moved = [c for c in ("XRP", "SOL") if c in bad]
+    for c in moved:
+        bad.remove(c)
+        st.setdefault("deviation_blacklist_until", {})[c] = time.time() + 4*3600
+    st["deviation_blacklist_migrated"] = True
+    return moved
+
 class Engine:
     def __init__(self, cfg, client, state_path=None, snapshot_path=None, log_path=None, bus=None):
         self.cfg, self.client = cfg, client
@@ -665,6 +716,7 @@ class Engine:
         # M2-2.4输家冷却全量重建(见migrate_loser_cooldowns):重启/更新
         # 不得清掉或缩短冷却,ASTS连砍重开根源在此。
         migrate_loser_cooldowns(self.st)
+        migrate_deviation_blacklist(self.st)  # M2-2.6误杀币移出永久拉黑
         self.recent, self.errors = [], []
         self.ledger = SafeLedger(self.st, self.log)
         self.market = MarketCache(client)
@@ -762,13 +814,35 @@ class Engine:
     # ---- 行情（批量缓存）----
     def tickers(self):
         return self.market.tickers()
-    def _blacklist_untradable(self, inst, err):
-        if any(c in str(err) for c in ("51001","51155","51121")):
+    def _is_blacklisted(self, inst):
+        coin = inst.split("-")[0]
+        if coin in (self.st.get("untradable_coins") or []):
+            return True
+        return time.time() < float(
+            (self.st.get("deviation_blacklist_until") or {}).get(coin, 0))
+
+    def _blacklist_coin(self, inst, why, permanent=False):
+        # M2-2.6拉黑全路径:名单+4h冷却双写。旧版只写untradable_coins
+        # 且仅scan_universe过滤,南固定池SOL拉黑37秒即重开。现候选
+        # 循环/open_position入口/strong_add/轮动候选全查_is_blacklisted,
+        # 冷却再兜底名单被清/重启迁移丢失。偏离拉黑限时4h(币本身可
+        # 交易),不可交易才永久进untradable_coins。
+        coin = inst.split("-")[0]
+        if permanent:
             bad = self.st.setdefault("untradable_coins", [])
-            coin = inst.split("-")[0]
             if coin not in bad:
                 bad.append(coin)
-                self.log({"action": "coin_untradable_blacklisted", "inst": inst})
+        else:
+            self.st.setdefault("deviation_blacklist_until", {})[coin] = \
+                time.time() + 4*3600
+        self.st.setdefault("cooldown_until", {})[inst] = max(
+            float(self.st["cooldown_until"].get(inst, 0)), time.time() + 4*3600)
+        self.log({"action": "coin_blacklisted", "inst": inst, "why": why,
+                  "permanent": permanent})
+
+    def _blacklist_untradable(self, inst, err):
+        if any(c in str(err) for c in ("51001","51155","51121")):
+            self._blacklist_coin(inst, "untradable", permanent=True)
             return True
         return False
 
@@ -1249,6 +1323,9 @@ class Engine:
 
     def open_position(self, plan_name, sig, margin, leverage):
         inst, side = sig["inst"], sig["side"]
+        if self._is_blacklisted(inst):  # M2-2.6下单入口终闸,任何路径不得绕过拉黑
+            self.log({"action": "open_skip_blacklisted", "plan": plan_name, "inst": inst})
+            return False
         _order_ts = int(time.time() * 1000)
         # 开仓前单币实际持仓复查 fail-closed（防叠仓）
         try:
@@ -1466,19 +1543,35 @@ class Engine:
             # M2-2.2偏离熔断双向:张数与意图偏离>20%即平+拉黑(BCH实际保证金仅意图15%
             # 未熔断,旧版只查向上>1.2倍)。张数不受价格波动影响,部分落袋已同步缩放meta。
             _live_sz=abs(float(p.get("pos") or 0)); _meta_sz=float(meta.get("sz") or 0)
-            _sz_dev = bool(_meta_sz and _live_sz and abs(_live_sz-_meta_sz) > _meta_sz*0.2)
-            if _sz_dev or (_exp and _notional > _exp*1.2) or margin > plan["max_margin"]*1.5:
-                # LIT类:实际仓位远超预期立即平仓+拉黑,防合约乘数误读爆仓
+            try:
+                _age_s = time.time() - datetime.datetime.fromisoformat(
+                    meta.get("opened_at") or "").timestamp()
+            except Exception:
+                _age_s = None  # age未知按存量仓处理,只报警不abort
+            _dev_act, _dev_why = deviation_action(
+                _age_s, _live_sz, _meta_sz, _notional, _exp, margin,
+                plan["max_margin"])
+            if _dev_act == "abort":
+                # 仅新开仓180s内向上偏离(LIT合约乘数类)平仓+拉黑
                 try:
                     self.close_position(inst, meta, "margin_deviation_abort", abs(float(p["pos"])))
                 except Exception:
                     continue
-                bad=self.st.setdefault("untradable_coins",[])
-                if inst.split("-")[0] not in bad: bad.append(inst.split("-")[0])
+                self._blacklist_coin(inst, "margin_deviation_abort")
                 self.log({"action":"margin_deviation_abort_blacklist","inst":inst,
                           "plan":meta["plan"],"notional":_notional,"expected":_exp,"margin":margin})
                 self.ledger.queue(inst, meta, est_pnl=upl, reason="margin_deviation_abort")
                 self.drop_tracking(inst); live_by.pop(inst,None); continue
+            if _dev_act == "resync":
+                # 存量/向下偏离:报警+meta以live为准重同步,不平仓不拉黑;
+                # 重同步后偏离消失,同仓不重复报警刷屏
+                self.log({"action":"margin_deviation_resync_alarm","inst":inst,
+                          "plan":meta["plan"],"why":_dev_why,"age_s":_age_s,
+                          "live_sz":_live_sz,"meta_sz":_meta_sz,
+                          "notional":_notional,"expected":_exp,"margin":margin})
+                if _live_sz: meta["sz"] = _live_sz
+                if _notional: meta["notional"] = _notional
+                if margin: meta["margin_est"] = margin
             if 0 < margin < 1.0:
                 # 粉尘仓（如 INJ 保证金0.057）占仓位无贡献，清掉释放槽位
                 try:
@@ -1565,7 +1658,8 @@ class Engine:
                 mom = 0.0
             mode = "strong" if mom >= 0.0015 else "weak" if mom <= 0.0003 else "normal"
             # 强势加仓：浮盈>10%保证金+强趋势，加 50% 一次，不加亏损仓
-            if (margin >= 5 and upl > margin * 0.10 and mode == "strong"
+            if (not self._is_blacklisted(inst)  # M2-2.6拉黑币存量仓不加仓
+                    and margin >= 5 and upl > margin * 0.10 and mode == "strong"
                     and not self.st["add_done"].get(inst)
                     and margin * 1.5 <= (25.0 if (meta["plan"] == "nantianmen"
                         and inst.split("-")[0] in MAJOR_COINS) else plan["add_cap"])):
@@ -1659,7 +1753,7 @@ class Engine:
                     rotate_coins = [r["coin"] for r in self._scan_cache[1][:8]] or plan["coins"]
                     for coin in rotate_coins:
                         cand = coin + "-USDT-SWAP"
-                        if cand in held:
+                        if cand in held or self._is_blacklisted(cand):
                             continue
                         try:
                             if abs(self.signal(cand)["score"]) >= plan["strong_score"]:
@@ -1917,9 +2011,12 @@ class Engine:
         held = [i for i, m in self.st["positions"].items() if m["plan"] == plan_name]
         slots = plan["max_positions"] - len(held)
         scan = self.scan_universe()
+        # M2-2.6:tier2+空槽>=3扩候选池/免强信号二次确认/小仓部署
+        _idle_scan_n, _waive_seen, _idle_margin_factor = fee_idle_terms(
+            self.fee_throttle(plan_name, eq_est)[2]["tier"], slots)
         if plan_name == "beitianmen" and scan:
-            plan_coins = [r["coin"] for r in scan[:14]] + [
-                c for c in plan["coins"] if c not in [r["coin"] for r in scan[:14]]]
+            plan_coins = [r["coin"] for r in scan[:_idle_scan_n]] + [
+                c for c in plan["coins"] if c not in [r["coin"] for r in scan[:_idle_scan_n]]]
         elif plan_name == "nantianmen":
             opp = [r["coin"] for r in scan[:3] if abs(r["chg24h"]) >= 0.04]
             plan_coins = list(plan["coins"]) + [c for c in opp
@@ -1974,6 +2071,8 @@ class Engine:
             inst = coin + "-USDT-SWAP"
             if inst in self.st["positions"]:
                 continue
+            if self._is_blacklisted(inst):
+                continue  # M2-2.6固定池/兜底池同样挡拉黑(旧版只挡扫盘)
             if time.time() < self.st["cooldown_until"].get(inst, 0):
                 continue
             if any(q.get("inst") == inst for q in self.st.get("pending_realized") or []):
@@ -1998,7 +2097,8 @@ class Engine:
                                   and _i.split("-")[0] in MAJOR_COINS)
                 if not major_south_ok(sig, _held_major):
                     continue  # 大币弱信号/逆周期/波动不够:不开,防拖累
-            if abs(sig["score"]) < 0.01:
+            if abs(sig["score"]) < 0.01 and not (
+                    _waive_seen and abs(sig["score"]) >= _waive_seen):
                 seen = self.st.setdefault("signal_seen", {})
                 prev = seen.get(inst) or {}
                 if not (prev.get("side") == sig["side"]
@@ -2056,6 +2156,7 @@ class Engine:
                           "held_side_margin": {k: round(v, 1) for k, v in _held_side.items()},
                           "budget_total": round(budget_total, 1),
                           "min_score": round(min_score, 6),
+                          "fee_tier": _fee_info["tier"], "scan_n": _idle_scan_n,
                           "scan_top": [r["coin"] for r in scan[:4]]})
             return
         weights = WEIGHTS[:len(chosen)]
@@ -2125,10 +2226,11 @@ class Engine:
             margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
             if _refill:
                 margin *= _refill_factor  # 补仓保证金打折,防触顶后报复性重仓
+            margin *= _idle_margin_factor  # M2-2.6 tier2闲置小仓部署,单笔费减半
             sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
             margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
             # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
-            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * _refill_factor * float(sig.get("size_factor") or 1.0))  # M2-2.4下限随确信度缩放,弱信号不被下限顶成全仓
+            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * _refill_factor * _idle_margin_factor * float(sig.get("size_factor") or 1.0))  # M2-2.4下限随确信度缩放,弱信号不被下限顶成全仓;2.6 tier2闲置下限同步减半否则小仓被顶回
             margin = min(margin, plan["max_margin"])
             if _major_caps:
                 margin = min(margin, _major_caps[1])  # 大币保证金<=25

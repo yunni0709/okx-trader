@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.17"
+ENGINE_VERSION = "M2-2.18"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -499,6 +499,20 @@ def dedupe_pending_realized(st):
     st["pending_realized"] = final
     return dropped
 
+def held_full_pending(st, inst):
+    """同币全平pending(held):平仓意图已登记但未入账。""" 
+    return next((q for q in st.get("pending_realized") or []
+                 if q.get("inst") == inst and not q.get("partial")), None)
+
+def quarantine_force_close_due(meta, pending, blacklisted, now=None):
+    """隔离/held活仓强制平仓到期判定(M2-2.18)。
+    不变量:全平pending与同币活仓并存=平仓未履约,不得只held等待/
+    落袋/加仓;隔离仓同理。失败60s重试防刷单,到期恒重试。"""
+    now = time.time() if now is None else now
+    if not (pending or meta.get("quarantine") or blacklisted):
+        return False
+    return now >= float(meta.get("quarantine_close_retry_ts") or 0)
+
 class SafeLedger(Ledger):
     """账本修复：全平 pending 只匹配全平历史；落袋即时入账(M2-2.3)。
 
@@ -580,14 +594,18 @@ class SafeLedger(Ledger):
                           "realized_pnl": None, "fee": None,
                           "amount_status": "部分落袋待全平入账"})
                 continue
-            if (item["inst"] in tracked and not item.get("pos_id")
-                    and int(item.get("attempts") or 0) < 30):
-                # 仓还在跟踪中（多为旧版部分落袋 pending）：禁止消费历史行，
-                # 等全平/跟踪清除后再按最早全平历史入账，防错配与重复记账。
+            if item["inst"] in tracked:
+                # M2-2.18全平pending+同币活仓=平仓未履约(BCH held
+                # est+8.475与活仓并存、mark越SL未平):恒禁止消费历史
+                # 行(不看pos_id/attempts,旧版30轮后会错配入账),
+                # 由manage隔离强制平仓收口,跟踪清除后才入账。
                 if not item.get("held_alerted"):
                     item["held_alerted"] = True
                     self.log({"action": "pending_held_position_still_tracked",
-                              "plan": item.get("plan"), "inst": item.get("inst")})
+                              "plan": item.get("plan"), "inst": item.get("inst"),
+                              "reason": item.get("reason"),
+                              "est_pnl": item.get("est_pnl"),
+                              "amount_status": "待对账"})
                 continue
             _stale_pos = False
             _hh=[h for h in hist_rows if item.get("pos_id") and str(h.get("posId") or "")==str(item.get("pos_id"))
@@ -1362,6 +1380,7 @@ class Engine:
                 # M2-2.17保原opened_at:重置会绕过pending互斥/冷却身份
                 "opened_at": (_pend or {}).get("opened_at") or now_iso(),
                 "adopted": True, "quarantine": _quarantine,
+                "quarantine_close_retry_ts": 0,
                 "pos_id": p.get("posId")}
             self.log({"action": "orphan_adopted", "inst": inst, "plan": plan,
                       "side": side, "quarantine": _quarantine,
@@ -2060,6 +2079,49 @@ class Engine:
             margin = float(p.get("margin") or meta.get("margin_est") or 0)
             if p.get("posId"):
                 meta["pos_id"] = p["posId"]
+            # M2-2.18 held pending/隔离活仓收口:BCH全平pending
+            # est+8.475与活仓并存、mark174.4越SL174.36仍live,
+            # 旧版只held报警+禁落袋,无任何路径驱动平仓。现恒强制
+            # 平live余量:成功不新排pending(held那笔等history入账,
+            # 防双记),失败保留跟踪60s重试,51169清跟踪留pending。
+            _held_pend = held_full_pending(self.st, inst)
+            if quarantine_force_close_due(meta, _held_pend,
+                                          self._is_blacklisted(inst)):
+                meta["quarantine"] = True
+                _live_sz_q = abs(float(p.get("pos") or 0))
+                try:
+                    self.close_position(inst, meta,
+                                        "quarantine_force_close", _live_sz_q)
+                except Exception as e:
+                    if "51169" in str(e):
+                        self.log({"action": "quarantine_force_close_no_position",
+                                  "inst": inst, "plan": meta["plan"],
+                                  "pending_reason": (_held_pend or {}).get("reason"),
+                                  "est_pnl": (_held_pend or {}).get("est_pnl"),
+                                  "amount_status": "待对账"})
+                        self.drop_tracking(inst); live_by.pop(inst, None)
+                    else:
+                        meta["quarantine_close_retry_ts"] = time.time() + 60
+                        self.log({"action": "quarantine_force_close_failed",
+                                  "inst": inst, "plan": meta["plan"],
+                                  "live_sz": _live_sz_q, "retry_s": 60,
+                                  "pending_reason": (_held_pend or {}).get("reason"),
+                                  "error": str(e)[:150]})
+                    continue
+                if not _held_pend:
+                    # 纯隔离仓无pending:排一笔全平对账;有held则复用
+                    self.ledger.queue(inst, meta,
+                        est_pnl=round(upl - abs(float(p.get("notionalUsd") or 0)) * 0.0005, 4),
+                        reason="quarantine_force_close", close_sz=_live_sz_q)
+                self.log({"action": "held_pending_live_force_closed",
+                          "inst": inst, "plan": meta["plan"],
+                          "live_sz": _live_sz_q,
+                          "pending_reason": (_held_pend or {}).get("reason"),
+                          "est_pnl": (_held_pend or {}).get("est_pnl"),
+                          "amount_status": "待对账"})
+                self.drop_tracking(inst); live_by.pop(inst, None); continue
+            if _held_pend or meta.get("quarantine"):
+                continue  # 重试未到期:隔离仓不落袋/加仓/轮动,只等强制平仓
             _notional=float(p.get("notionalUsd") or 0); _exp=float(meta.get("notional") or 0)
             # M2-2.2偏离熔断双向:张数与意图偏离>20%即平+拉黑(BCH实际保证金仅意图15%
             # 未熔断,旧版只查向上>1.2倍)。张数不受价格波动影响,部分落袋已同步缩放meta。

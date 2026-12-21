@@ -1,3 +1,4 @@
+# S3.18 pending入账兜底(16:44巡检:pending多笔est_pnl为空,20轮后仍永不入账):attempts>=20无历史候选时按est_pnl入账,est为空按0入账并标注未对账,清队列防积压。仅模拟。
 # S3.17 51169证无仓即确认平仓(16:38用户指出仓位对不上:live3 vs tracked10,7仓fallback_no_position=True仍保留跟踪计估算浮盈,实际已TP/SL平掉):51169+missing>=10确认平仓,删跟踪停估算,入pending队列查历史(limit100)补记已实现,20轮查不到按封顶估算入账并标注未对账。仅模拟。
 # S3.16 漏报仓穿止盈兜底+估算封顶(16:24巡检:live3 vs tracked10,7仓漏报估算,公开价6仓已穿TP,估算浮盈越TP计入权益致南192.01/北1489.58虚高,漏报逻辑只兜底硬砍不锁利):估算upl封顶TP价/封底SL价;漏报仓公开价穿TP且tp在盈利侧时reduceOnly兜底平仓锁利并证存续(51169转fallback_no_position停重试)。仅模拟。
 # S3.15 快照估算兜底+漏报查历史降频(16:04巡检:SSL抖动时write_snapshot ticker失败静默记0,LINK/NEAR/DOGE估算全丢北权益高估约12.9;单轮周期被4仓positions-history+SSL重试拖到4分31秒):估算成功存last_upl_est,失败沿用上次估算并标estimated;missing>=10查平仓历史改每3轮一次(入账最多延迟2轮),其余轮直接估算兜底。仅模拟。
@@ -39,7 +40,7 @@ RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
 class _SkipHist(Exception): pass  # S3.15 内部跳过标记
-VERSION = "S3.17"
+VERSION = "S3.18"
 
 DEFAULTS = {
     "simulated": True,
@@ -698,8 +699,8 @@ def process_pending_realized(st):
                 pend.remove(item)
             else:
                 item["attempts"] = int(item.get("attempts") or 0) + 1
-                if item["attempts"] >= 20 and item.get("est_pnl") is not None:
-                    pnl = float(item["est_pnl"])
+                if item["attempts"] >= 20:
+                    pnl = float(item.get("est_pnl") or 0)
                     st["realized"][item["plan"]] = round(st["realized"].get(item["plan"], 0.0) + pnl, 4)
                     log({"action": "pending_realized_booked_estimate_unreconciled", "plan": item["plan"], "inst": item["inst"], "realized_pnl_est": pnl})
                     pend.remove(item)

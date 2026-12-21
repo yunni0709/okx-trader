@@ -1,6 +1,6 @@
 {
-  "version": "S3.17",
-  "notes": "S3.17 fallback_no_position (51169) + missing>=10 confirms closed: drop tracking, stop estimated upl, queue pending realized with limit100 history lookup, estimate-book after 20 attempts unreconciled. Fixes live3 vs tracked10 phantom positions. Demo only.",
+  "version": "S3.18",
+  "notes": "S3.18 pending realized fallback: after 20 attempts without history candidate, book est_pnl or 0 unreconciled and clear queue. Demo only.",
   "download_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
   "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py"
 }

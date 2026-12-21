@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.27"
+ENGINE_VERSION = "M1-1.28"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -903,161 +903,172 @@ class Engine:
                 self.errors.append({"inst": inst, "error": str(e)[:120]})
 
     def open_new(self, live_by, deadline_ts):
-        hour = datetime.datetime.now().hour
+        # 南北两条线并行跑，互不抢周期预算
         deadline_ts = max(deadline_ts, time.time() + 60)
-        for plan_name in ("nantianmen", "beitianmen"):
-            plan = PLANS[plan_name]
-            if time.time() > deadline_ts:
-                self.log({"action": "cycle_budget_skip_open", "plan": plan_name}); return
-            _, eq_live, eq_est = self.equity(plan_name, live_by)
-            if eq_est <= plan["fail_line"]:
-                self.log({"action": "fail_line_hit", "plan": plan_name, "equity_live": round(eq_live, 2)})
-                continue
-            if eq_est >= plan["target"]:
-                self.log({"action": "target_hit_stop_opening", "plan": plan_name})
-                continue
-            if DEADLINE is not None and datetime.datetime.now() >= DEADLINE:
-                self.log({"action": "deadline_stop_opening", "plan": plan_name}); continue
-            held = [i for i, m in self.st["positions"].items() if m["plan"] == plan_name]
-            slots = plan["max_positions"] - len(held)
-            scan = self.scan_universe()
-            if plan_name == "beitianmen" and scan:
-                plan_coins = [r["coin"] for r in scan[:14]] + [
-                    c for c in plan["coins"] if c not in [r["coin"] for r in scan[:14]]]
-            elif plan_name == "nantianmen":
-                opp = [r["coin"] for r in scan[:3] if abs(r["chg24h"]) >= 0.04]
-                plan_coins = list(plan["coins"]) + [c for c in opp
-                                                    if c not in plan["coins"]]
-                if slots <= 0 and opp:
-                    self._south_opportunity_rotate(live_by, opp)
-                    continue
-            else:
-                plan_coins = plan["coins"]
-            if slots <= 0:
-                continue
-            used = sum(float(m.get("margin_est") or 0)
-                       for m in self.st["positions"].values() if m["plan"] == plan_name)
-            budget_total = (max(plan["budget_floor"], eq_est * plan["deploy_pct"])
-                            if eq_est > plan["initial"] else eq_est * plan["deploy_pct"])
-            budget_left = budget_total - used
-            if budget_left <= 0:
-                continue
-            power = plan_name == "nantianmen" and hour >= POWER_HOUR
-            min_score = POWER_MIN_SCORE if power else plan["min_score"]
-            # 尺度自适应（用户2026-12-21：不断尝试调整、别卡死）：
-            # 每10分钟看一次：有空槽却开得太少→门槛放松15%；开满上限→收紧15%。
-            # 系数钳在0.6~1.6，调整记日志，战报可核。
-            adapt = self.st.setdefault("adapt", {})
-            rec = adapt.setdefault(plan_name, {"factor": 1.0, "ts": 0})
-            if time.time() - float(rec.get("ts", 0)) >= 600:
-                opens_h = len([t for t in self.st.get("open_history", {}).get(plan_name, [])
-                               if time.time() - t < 3600])
-                old_f = float(rec.get("factor", 1.0))
-                if slots >= 2:
-                    rec["factor"] = max(0.6, old_f * 0.85)
-                elif opens_h >= plan["open_cap_hour"] * 2:
-                    rec["factor"] = min(1.6, old_f * 1.15)
-                rec["ts"] = time.time()
-                if rec["factor"] != old_f:
-                    self.log({"action": "adapt_tune", "plan": plan_name,
-                              "factor": round(rec["factor"], 3),
-                              "opens_last_hour": opens_h, "slots": slots})
-            min_score = min_score * float(rec.get("factor", 1.0))
-            cands = []
-            # 候选必须用上面算出的动态 plan_coins（北扫盘top8/南固定池+机会币），
-            # 遍历固定池等于动态扫盘从未生效。
-            for coin in plan_coins:
-                inst = coin + "-USDT-SWAP"
-                if inst in self.st["positions"]:
-                    continue
-                if time.time() < self.st["cooldown_until"].get(inst, 0):
-                    continue
-                last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
-                if time.time() - last_open < SAME_COIN_COOLDOWN_S:
-                    continue
-                coin_opens = [t for t in self.st.get("coin_open_ts", {}).get(inst, [])
-                              if time.time() - t < 4 * 3600]
-                if len(coin_opens) >= 4:
-                    continue
-                rec = self.st["hard_cut_history"].get(inst, {})
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(self._open_plan, n, live_by, deadline_ts)
+                    for n in ("nantianmen", "beitianmen")]
+            for f in futs:
                 try:
-                    sig = self.signal(inst)
+                    f.result(timeout=90)
                 except Exception as e:
-                    self.errors.append({"inst": inst, "error": str(e)[:120]}); continue
-                if abs(sig["score"]) < min_score:
-                    continue
-                if abs(sig["score"]) < 0.01:
-                    seen = self.st.setdefault("signal_seen", {})
-                    prev = seen.get(inst) or {}
-                    if not (prev.get("side") == sig["side"]
-                            and time.time() - float(prev.get("ts", 0)) < 180):
-                        seen[inst] = {"side": sig["side"], "ts": time.time()}
-                        continue
+                    self.errors.append({"stage": "open_new", "error": str(e)[:150]})
+
+    def _open_plan(self, plan_name, live_by, deadline_ts):
+        hour = datetime.datetime.now().hour
+        plan = PLANS[plan_name]
+        if time.time() > deadline_ts:
+            self.log({"action": "cycle_budget_skip_open", "plan": plan_name}); return
+        _, eq_live, eq_est = self.equity(plan_name, live_by)
+        if eq_est <= plan["fail_line"]:
+            self.log({"action": "fail_line_hit", "plan": plan_name, "equity_live": round(eq_live, 2)})
+            return
+        if eq_est >= plan["target"]:
+            self.log({"action": "target_hit_stop_opening", "plan": plan_name})
+            return
+        if DEADLINE is not None and datetime.datetime.now() >= DEADLINE:
+            self.log({"action": "deadline_stop_opening", "plan": plan_name}); return
+        held = [i for i, m in self.st["positions"].items() if m["plan"] == plan_name]
+        slots = plan["max_positions"] - len(held)
+        scan = self.scan_universe()
+        if plan_name == "beitianmen" and scan:
+            plan_coins = [r["coin"] for r in scan[:14]] + [
+                c for c in plan["coins"] if c not in [r["coin"] for r in scan[:14]]]
+        elif plan_name == "nantianmen":
+            opp = [r["coin"] for r in scan[:3] if abs(r["chg24h"]) >= 0.04]
+            plan_coins = list(plan["coins"]) + [c for c in opp
+                                                if c not in plan["coins"]]
+            if slots <= 0 and opp:
+                self._south_opportunity_rotate(live_by, opp)
+                return
+        else:
+            plan_coins = plan["coins"]
+        if slots <= 0:
+            return
+        used = sum(float(m.get("margin_est") or 0)
+                   for m in self.st["positions"].values() if m["plan"] == plan_name)
+        budget_total = (max(plan["budget_floor"], eq_est * plan["deploy_pct"])
+                        if eq_est > plan["initial"] else eq_est * plan["deploy_pct"])
+        budget_left = budget_total - used
+        if budget_left <= 0:
+            return
+        power = plan_name == "nantianmen" and hour >= POWER_HOUR
+        min_score = POWER_MIN_SCORE if power else plan["min_score"]
+        # 尺度自适应（用户2026-12-21：不断尝试调整、别卡死）：
+        # 每10分钟看一次：有空槽却开得太少→门槛放松15%；开满上限→收紧15%。
+        # 系数钳在0.6~1.6，调整记日志，战报可核。
+        adapt = self.st.setdefault("adapt", {})
+        rec = adapt.setdefault(plan_name, {"factor": 1.0, "ts": 0})
+        if time.time() - float(rec.get("ts", 0)) >= 600:
+            opens_h = len([t for t in self.st.get("open_history", {}).get(plan_name, [])
+                           if time.time() - t < 3600])
+            old_f = float(rec.get("factor", 1.0))
+            if slots >= 2:
+                rec["factor"] = max(0.6, old_f * 0.85)
+            elif opens_h >= plan["open_cap_hour"] * 2:
+                rec["factor"] = min(1.6, old_f * 1.15)
+            rec["ts"] = time.time()
+            if rec["factor"] != old_f:
+                self.log({"action": "adapt_tune", "plan": plan_name,
+                          "factor": round(rec["factor"], 3),
+                          "opens_last_hour": opens_h, "slots": slots})
+        min_score = min_score * float(rec.get("factor", 1.0))
+        cands = []
+        # 候选必须用上面算出的动态 plan_coins（北扫盘top8/南固定池+机会币），
+        # 遍历固定池等于动态扫盘从未生效。
+        for coin in plan_coins:
+            inst = coin + "-USDT-SWAP"
+            if inst in self.st["positions"]:
+                continue
+            if time.time() < self.st["cooldown_until"].get(inst, 0):
+                continue
+            last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
+            if time.time() - last_open < SAME_COIN_COOLDOWN_S:
+                continue
+            coin_opens = [t for t in self.st.get("coin_open_ts", {}).get(inst, [])
+                          if time.time() - t < 4 * 3600]
+            if len(coin_opens) >= 4:
+                continue
+            rec = self.st["hard_cut_history"].get(inst, {})
+            try:
+                sig = self.signal(inst)
+            except Exception as e:
+                self.errors.append({"inst": inst, "error": str(e)[:120]}); return
+            if abs(sig["score"]) < min_score:
+                continue
+            if abs(sig["score"]) < 0.01:
+                seen = self.st.setdefault("signal_seen", {})
+                prev = seen.get(inst) or {}
+                if not (prev.get("side") == sig["side"]
+                        and time.time() - float(prev.get("ts", 0)) < 180):
                     seen[inst] = {"side": sig["side"], "ts": time.time()}
-                if plan_name == "beitianmen" and (sig["vol_quote_20h"] < 5_000_000
-                                                  or sig["atr_pct"] > 0.02):
-                    continue    # 北小币流动性过滤
-                if (time.time() < float(rec.get("until", 0))
-                        and rec.get("side") == sig["side"]):
-                    continue    # 硬砍同向冷却（反向可开）
-                sig = dict(sig); sig["size_factor"] = 1.0
-                if int(rec.get("streak", 0)) >= 2 and \
-                        time.time() - float(rec.get("last_ts", 0)) <= 4 * 3600:
-                    sig["size_factor"] *= 0.5     # 连砍减半
-                if (sig["side"] == "long") != (sig["trend_1h"] >= 0) and abs(sig["trend_1h"]) > 0.002:
-                    sig["size_factor"] *= 0.5     # 逆 1H 趋势减半
-                f = sig.get("funding", 0)
-                crowded = f if sig["side"] == "long" else -f
-                if crowded > 0.001:
                     continue
-                if crowded > 0.0005:
-                    sig["size_factor"] *= 0.5     # 资金费拥挤
-                cands.append(sig)
-            cands.sort(key=lambda s: -abs(s["score"]))
-            # 北震荡市无强信号抬门槛
-            if plan_name == "beitianmen" and cands and \
-                    max(abs(c["score"]) for c in cands) < 0.006:
-                cands = [c for c in cands if abs(c["score"]) >= 0.0015]
-            chosen = cands[:slots]
-            if not chosen:
+                seen[inst] = {"side": sig["side"], "ts": time.time()}
+            if plan_name == "beitianmen" and (sig["vol_quote_20h"] < 5_000_000
+                                              or sig["atr_pct"] > 0.02):
+                continue    # 北小币流动性过滤
+            if (time.time() < float(rec.get("until", 0))
+                    and rec.get("side") == sig["side"]):
+                continue    # 硬砍同向冷却（反向可开）
+            sig = dict(sig); sig["size_factor"] = 1.0
+            if int(rec.get("streak", 0)) >= 2 and \
+                    time.time() - float(rec.get("last_ts", 0)) <= 4 * 3600:
+                sig["size_factor"] *= 0.5     # 连砍减半
+            if (sig["side"] == "long") != (sig["trend_1h"] >= 0) and abs(sig["trend_1h"]) > 0.002:
+                sig["size_factor"] *= 0.5     # 逆 1H 趋势减半
+            f = sig.get("funding", 0)
+            crowded = f if sig["side"] == "long" else -f
+            if crowded > 0.001:
                 continue
-            weights = WEIGHTS[:len(chosen)]
-            by_side = {}
-            for s, w in zip(chosen, weights):
-                by_side[s["side"]] = by_side.get(s["side"], 0) + w
-            scales = same_dir_scales(by_side, plan["same_dir_cap"])
-            hist = [t for t in self.st["open_history"].get(plan_name, [])
-                    if time.time() - t < 3600]
-            self.st["open_history"][plan_name] = hist
-            for sig, w in zip(chosen, weights):
-                if time.time() > deadline_ts:
-                    return
-                if slots < 2 and not quality_gate(plan, len(hist), sig["score"], hour):
-                    self.log({"action": "open_rate_cap_weak_skip", "plan": plan_name,
-                              "inst": sig["inst"], "opens_last_hour": len(hist)})
-                    continue
-                lev = plan["strong_leverage"] if abs(sig["score"]) >= plan["strong_score"] \
-                    else plan["leverage"]
-                margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
-                sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
-                margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
-                # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
-                margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12))
-                margin = min(margin, plan["max_margin"])
-                min_margin = 20 if plan_name == "beitianmen" else 5
-                if margin < min_margin:
-                    self.log({"action": "open_skip_margin_too_small", "plan": plan_name,
-                              "inst": sig["inst"], "margin": round(margin, 4),
-                              "min_margin": min_margin})
-                    continue
-                try:
-                    if self.open_position(plan_name, sig, margin, lev):
-                        hist.append(time.time())
-                except Exception as e:
-                    self.st["cooldown_until"][sig["inst"]] = time.time() + 60
-                    self._blacklist_untradable(sig["inst"], e)
-                    self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
-                              "error": str(e)[:150]})
+            if crowded > 0.0005:
+                sig["size_factor"] *= 0.5     # 资金费拥挤
+            cands.append(sig)
+        cands.sort(key=lambda s: -abs(s["score"]))
+        # 北震荡市无强信号抬门槛
+        if plan_name == "beitianmen" and cands and \
+                max(abs(c["score"]) for c in cands) < 0.006:
+            cands = [c for c in cands if abs(c["score"]) >= 0.0015]
+        chosen = cands[:slots]
+        if not chosen:
+            return
+        weights = WEIGHTS[:len(chosen)]
+        by_side = {}
+        for s, w in zip(chosen, weights):
+            by_side[s["side"]] = by_side.get(s["side"], 0) + w
+        scales = same_dir_scales(by_side, plan["same_dir_cap"])
+        hist = [t for t in self.st["open_history"].get(plan_name, [])
+                if time.time() - t < 3600]
+        self.st["open_history"][plan_name] = hist
+        for sig, w in zip(chosen, weights):
+            if time.time() > deadline_ts:
+                return
+            if slots < 2 and not quality_gate(plan, len(hist), sig["score"], hour):
+                self.log({"action": "open_rate_cap_weak_skip", "plan": plan_name,
+                          "inst": sig["inst"], "opens_last_hour": len(hist)})
+                continue
+            lev = plan["strong_leverage"] if abs(sig["score"]) >= plan["strong_score"] \
+                else plan["leverage"]
+            margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
+            sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
+            margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
+            # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
+            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12))
+            margin = min(margin, plan["max_margin"])
+            min_margin = 20 if plan_name == "beitianmen" else 5
+            if margin < min_margin:
+                self.log({"action": "open_skip_margin_too_small", "plan": plan_name,
+                          "inst": sig["inst"], "margin": round(margin, 4),
+                          "min_margin": min_margin})
+                continue
+            try:
+                if self.open_position(plan_name, sig, margin, lev):
+                    hist.append(time.time())
+            except Exception as e:
+                self.st["cooldown_until"][sig["inst"]] = time.time() + 60
+                self._blacklist_untradable(sig["inst"], e)
+                self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
+                          "error": str(e)[:150]})
 
     # ---- 快照 / 主循环 ----
     def snapshot(self, live):

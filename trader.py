@@ -1,3 +1,4 @@
+# S3.7 根治叠仓(用户批评15分钟冷却太钝):冷却15->2分钟;开仓前单独查该币实际持仓positions?instId,有仓跳过,接口失败宁可不开(fail-closed),不依赖全量持仓列表漏报。平仓后新行情2分钟后可重开。仅模拟。
 # S3.6 防叠仓终极闸:同计划同币开仓后15分钟内禁止再开(不依赖持仓接口/跟踪状态),堵NEAR/LINK每90秒重开叠加。强信号也等,宁可慢不可叠。仅模拟。
 # S3.5 上限改质量门(用户批评一刀切砍太少丢机会/北空置40分钟浪费):上限南8/北16次每小时只限弱信号,强信号(|score|>=0.02多周期同向)不受上限保留机会;无机会滚动等待不乱开。仅模拟。
 # S3.4 北上限放宽10->14次/小时(数据:北空仓约40分钟,上限计数含NEAR叠仓bug的重复开仓,卡住正常开仓;南6次不变)。仅模拟。
@@ -30,7 +31,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.6"
+VERSION = "S3.7"
 
 DEFAULTS = {
     "simulated": True,
@@ -98,7 +99,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.6"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.7"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -953,8 +954,16 @@ def scan_once():
             if sig["inst"] in occupied:
                 continue
             _last_open = st.setdefault("last_open_ts", {}).get(plan_name + ":" + sig["inst"], 0)
-            if time.time() - _last_open < 900:
-                log({"action":"open_same_coin_cooldown","plan":plan_name,"inst":sig["inst"],"left_seconds":int(900-(time.time()-_last_open))}); continue
+            if time.time() - _last_open < 120:
+                log({"action":"open_same_coin_cooldown","plan":plan_name,"inst":sig["inst"],"left_seconds":int(120-(time.time()-_last_open))}); continue
+            # S3.7开仓前复查该币实际持仓,防全量接口漏报叠仓;查不到宁可不开
+            if not DRY:
+                try:
+                    _chk = http("GET", f"/api/v5/account/positions?instType=SWAP&instId={sig['inst']}", private=True)
+                    if any(float(r.get("pos") or 0) != 0 for r in (_chk or [])):
+                        log({"action":"open_skip_actual_position_exists","plan":plan_name,"inst":sig["inst"]}); continue
+                except Exception as e:
+                    log({"action":"open_skip_position_check_failed","plan":plan_name,"inst":sig["inst"],"error":str(e)[:150]}); continue
             try:
                 lev = pc.get("strong_leverage", pc["leverage"]) if abs(sig["score"]) >= pc.get("strong_score", 9) else pc["leverage"]
                 plan = plan_open(sig, margin, lev, plan_name)
@@ -997,13 +1006,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.6"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.7"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.6"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.7"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

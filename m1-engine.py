@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.35"
+ENGINE_VERSION = "M1-1.36"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -263,7 +263,7 @@ class Engine:
     def tickers(self):
         return self.market.tickers()
     def _blacklist_untradable(self, inst, err):
-        if "51001" in str(err) or "51155" in str(err):
+        if any(c in str(err) for c in ("51001","51155","51121")):
             bad = self.st.setdefault("untradable_coins", [])
             coin = inst.split("-")[0]
             if coin not in bad:

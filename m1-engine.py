@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.6"
+ENGINE_VERSION = "M2-2.7"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -23,6 +23,17 @@ def _validate_update_payload_m2(payload):
         return False, "not an M1/M2 engine update"
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
+
+# M2-2.7合约校验前置(02:44 ZHONGJI 51121/XPL margin_est0.01):
+# 根源1 fmt按lotSz数量级定小数位,lotSz=0.25/2.5类步长被截断成非倍数
+# (0.25->"0.2")触发51121,是我方格式bug非币不可交易。Decimal按步长
+# 原始字符串量化,数量恒为lotSz整数倍。
+from decimal import Decimal, ROUND_FLOOR
+def fmt_sz(sz, lot):
+    d=Decimal(str(lot)); q=(Decimal(str(sz))/d).to_integral_value(rounding=ROUND_FLOOR)*d
+    return format(q.normalize(),'f') if q==q.to_integral_value() else format(q,'f')
+def quantize_sz(sz, lot):
+    return float(fmt_sz(sz, lot))
 
 # M2-2.2探针提速(用户01:24所有探针再快一点;PEPE保护单已成交确认滞后3分15秒):
 # missing确认轮次10->3。防漏报活仓误平不变量:确认类证据(平仓历史全平/
@@ -705,6 +716,15 @@ def migrate_deviation_blacklist(st):
     st["deviation_blacklist_migrated"] = True
     return moved
 
+def migrate_51121_blacklist(st):
+    """M2-2.7:ZHONGJI因我方fmt截断51121被永久拉黑,移出永久名单。"""
+    if st.get("blacklist_51121_migrated"): return []
+    bad=st.setdefault("untradable_coins",[])
+    moved=[c for c in ("ZHONGJI",) if c in bad]
+    for c in moved: bad.remove(c)
+    st["blacklist_51121_migrated"]=True
+    return moved
+
 class Engine:
     def __init__(self, cfg, client, state_path=None, snapshot_path=None, log_path=None, bus=None):
         self.cfg, self.client = cfg, client
@@ -717,6 +737,7 @@ class Engine:
         # 不得清掉或缩短冷却,ASTS连砍重开根源在此。
         migrate_loser_cooldowns(self.st)
         migrate_deviation_blacklist(self.st)  # M2-2.6误杀币移出永久拉黑
+        migrate_51121_blacklist(self.st)  # M2-2.7 fmt bug误杀移出永久拉黑
         self.recent, self.errors = [], []
         self.ledger = SafeLedger(self.st, self.log)
         self.market = MarketCache(client)
@@ -818,8 +839,9 @@ class Engine:
         coin = inst.split("-")[0]
         if coin in (self.st.get("untradable_coins") or []):
             return True
-        return time.time() < float(
-            (self.st.get("deviation_blacklist_until") or {}).get(coin, 0))
+        return time.time() < max(float(
+            (self.st.get("deviation_blacklist_until") or {}).get(coin, 0)),
+            float((self.st.get("spec_bad_until") or {}).get(coin, 0)))
 
     def _blacklist_coin(self, inst, why, permanent=False):
         # M2-2.6拉黑全路径:名单+4h冷却双写。旧版只写untradable_coins
@@ -841,10 +863,45 @@ class Engine:
                   "permanent": permanent})
 
     def _blacklist_untradable(self, inst, err):
-        if any(c in str(err) for c in ("51001","51155","51121")):
+        # M2-2.7拒单拉黑分级:51001/51155真不可交易才永久;51121数量
+        # 倍数是我方量化问题,只规格冷却24h不永久误杀可交易币。
+        if any(c in str(err) for c in ("51001","51155")):
             self._blacklist_coin(inst, "untradable", permanent=True)
             return True
+        if "51121" in str(err):
+            coin=inst.split("-")[0]
+            self.st.setdefault("spec_bad_until",{})[coin]=time.time()+24*3600
+            self.st.setdefault("cooldown_until",{})[inst]=max(
+                float(self.st["cooldown_until"].get(inst,0)),time.time()+24*3600)
+            self.log({"action":"coin_spec_cooldown","inst":inst,
+                      "why":"51121_quantity_step","permanent":False})
+            return True
         return False
+    def _spec_ok(self, inst, plan_name=None):
+        """M2-2.7合约校验前置到候选过滤:规格缺失/状态异常/最小张数
+        保证金已超单仓帽(开不出合规仓)一律候选阶段剔除,不占信号
+        计算与开仓尝试计数。规格坏币记24h spec_bad_until。"""
+        coin=inst.split("-")[0]
+        if time.time() < float((self.st.get("spec_bad_until") or {}).get(coin,0)):
+            return False
+        try:
+            spec=self.instrument(inst)
+            ct=float(spec["ctVal"])*float(spec.get("ctMult") or 1)
+            lot,min_sz,tick=float(spec["lotSz"]),float(spec["minSz"]),float(spec["tickSz"])
+            state=str(spec.get("state") or "live")
+        except Exception:
+            return False
+        if ct<=0 or lot<=0 or min_sz<=0 or tick<=0 or state!="live":
+            self.st.setdefault("spec_bad_until",{})[coin]=time.time()+24*3600
+            self.log({"action":"candidate_skip_spec_invalid","inst":inst,"state":state})
+            return False
+        # min_sz须为lotSz倍数,否则任何数量都51121
+        if abs(min_sz/lot-round(min_sz/lot))>1e-6:
+            self.st.setdefault("spec_bad_until",{})[coin]=time.time()+24*3600
+            self.log({"action":"candidate_skip_spec_step","inst":inst,
+                      "lotSz":spec.get("lotSz"),"minSz":spec.get("minSz")})
+            return False
+        return True
 
     def simulated_coins(self):
         """模拟盘可交易合约集（带模拟头请求 instruments），缓存进 state。
@@ -1207,7 +1264,7 @@ class Engine:
         body = {"instId": inst, "tdMode": "isolated",
                 "side": ("sell" if side == "long" else "buy") if reduce_only
                         else ("buy" if side == "long" else "sell"),
-                "ordType": "market", "sz": fmt(sz, float(spec["lotSz"])),
+                "ordType": "market", "sz": fmt_sz(sz, spec["lotSz"]),
                 "clOrdId": cl_ord_id(plan_name, inst, side + ("_close" if reduce_only else ""))}
         if reduce_only:
             body["reduceOnly"] = "true"
@@ -1356,7 +1413,7 @@ class Engine:
         ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
         lot, min_sz, tick = float(spec["lotSz"]), float(spec["minSz"]), float(spec["tickSz"])
         price = self.mark_px(inst) or sig["price"]
-        sz = round_step(margin * leverage / (price * ct), lot)
+        sz = quantize_sz(margin * leverage / (price * ct), spec["lotSz"])
         if sz < min_sz:
             return False
         plan = PLANS[plan_name]
@@ -1390,7 +1447,7 @@ class Engine:
                 m = re.search(r"more than ([\d.]+)", msg)
                 if not m:
                     raise
-                sz = round_step(float(m.group(1)) * 0.95, lot)
+                sz = quantize_sz(float(m.group(1)) * 0.95, spec["lotSz"])
                 if sz < min_sz:
                     return False
                 meta["sz"] = round(sz, 8)
@@ -1399,8 +1456,11 @@ class Engine:
                 # 51004缩量后必须复查保证金下限：INJ上限仅约4张、缩完只剩0.06粉尘仓，
                 # 此前未复查导致粉尘仓反复开/清、污染开仓计数。低于下限直接放弃并冷却30分钟。
                 if meta["margin_est"] < min_margin:
+                    # M2-2.7 XPL类:51004上限缩量后保证金粉尘=合约规格
+                    # 与单仓帽不兼容,规格冷却24h候选前置剔除,不反复占位
+                    self.st.setdefault("spec_bad_until",{})[inst.split("-")[0]]=time.time()+24*3600
                     self.st["cooldown_until"][inst] = max(
-                        float(self.st["cooldown_until"].get(inst, 0)), time.time() + 1800)
+                        float(self.st["cooldown_until"].get(inst, 0)), time.time() + 24*3600)
                     self.log({"action": "open_skip_51004_below_min_margin", "plan": plan_name,
                               "inst": inst, "margin_est": meta["margin_est"],
                               "min_margin": min_margin, "sz": meta["sz"]})
@@ -2073,6 +2133,8 @@ class Engine:
                 continue
             if self._is_blacklisted(inst):
                 continue  # M2-2.6固定池/兜底池同样挡拉黑(旧版只挡扫盘)
+            if not self._spec_ok(inst, plan_name):
+                continue  # M2-2.7合约校验前置,不占信号/尝试计数
             if time.time() < self.st["cooldown_until"].get(inst, 0):
                 continue
             if any(q.get("inst") == inst for q in self.st.get("pending_realized") or []):

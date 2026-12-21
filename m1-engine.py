@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.32"
+ENGINE_VERSION = "M1-1.33"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -41,6 +41,7 @@ for _pn in PLANS.values():
     _pn["same_dir_cap"] = 0.50
 PLANS["beitianmen"].update(open_cap_hour=8, pocket_quarter_pct=0.20)
 PLANS["nantianmen"].update(open_cap_hour=6, pocket_quarter_pct=0.18)
+PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != "UNI"]
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
 # 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
@@ -983,6 +984,8 @@ class Engine:
             return
         power = plan_name == "nantianmen" and hour >= POWER_HOUR
         min_score = POWER_MIN_SCORE if power else plan["min_score"]
+        if slots >= 2:
+            min_score *= 0.5
         # 尺度自适应（用户2026-12-21：不断尝试调整、别卡死）：
         # 每10分钟看一次：有空槽却开得太少→门槛放松15%；开满上限→收紧15%。
         # 系数钳在0.6~1.6，调整记日志，战报可核。

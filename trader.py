@@ -1,3 +1,4 @@
+# S3.8 漏报仓兜底(14:24巡检主动发现NEAR漏报浮亏约-34程序无法硬砍):缺失>=3轮用公开价估算浮盈,触硬砍线直接平仓,不等接口恢复。仅模拟。
 # S3.7 根治叠仓(用户批评15分钟冷却太钝):冷却15->2分钟;开仓前单独查该币实际持仓positions?instId,有仓跳过,接口失败宁可不开(fail-closed),不依赖全量持仓列表漏报。平仓后新行情2分钟后可重开。仅模拟。
 # S3.6 防叠仓终极闸:同计划同币开仓后15分钟内禁止再开(不依赖持仓接口/跟踪状态),堵NEAR/LINK每90秒重开叠加。强信号也等,宁可慢不可叠。仅模拟。
 # S3.5 上限改质量门(用户批评一刀切砍太少丢机会/北空置40分钟浪费):上限南8/北16次每小时只限弱信号,强信号(|score|>=0.02多周期同向)不受上限保留机会;无机会滚动等待不乱开。仅模拟。
@@ -31,7 +32,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.7"
+VERSION = "S3.8"
 
 DEFAULTS = {
     "simulated": True,
@@ -99,7 +100,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.7"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.8"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -616,6 +617,22 @@ def scan_once():
             mc = st.setdefault("missing_count", {}); mc[inst] = int(mc.get(inst, 0)) + 1
             if mc[inst] < 10:
                 log({"action": "position_missing_unconfirmed", "inst": inst, "missing_count": mc[inst]})
+                if mc[inst] >= 3:
+                    _m = st["positions"][inst]
+                    try:
+                        _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
+                        _px = float(_t[0]["last"]); _en = float(_m.get("price") or 0); _not = float(_m.get("notional") or 0)
+                        if _en and _not:
+                            _dir = 1 if _m["side"] == "long" else -1
+                            _upl = _not * (_px - _en) / _en * _dir
+                            _pc2 = CFG["plans"][_m["plan"]]; _mar2 = float(_m.get("margin_est") or 0)
+                            _line2 = min(_pc2["hard_cut_usdt"], _mar2 * _pc2["hard_cut_margin_pct"]) if _mar2 else _pc2["hard_cut_usdt"]
+                            log({"action":"missing_position_upl_est","inst":inst,"upl_est":round(_upl,2),"hard_line":round(_line2,2)})
+                            if _upl <= -_line2:
+                                close(inst, _m["side"], abs(float(_m.get("sz") or 0)))
+                                log({"action":"missing_position_fallback_close","inst":inst,"upl_est":round(_upl,2)})
+                    except Exception as e:
+                        log({"action":"missing_fallback_error","inst":inst,"error":str(e)[:150]})
                 continue
             meta = st["positions"][inst]; cand = []
             try:
@@ -1006,13 +1023,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.7"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.8"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.7"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.8"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

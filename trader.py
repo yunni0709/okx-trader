@@ -35,7 +35,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.12"
+VERSION = "S3.13"
 
 DEFAULTS = {
     "simulated": True,
@@ -694,7 +694,7 @@ def scan_once():
         log({"action": "s28_accounting_correction", "nantianmen_realized_cum": -10.47, "beitianmen_realized_cum": 267.52, "note": "reset to 10:44 verified, duplicate-count window excluded"})
     for inst in list(st["positions"]):
         if inst in live_by_inst:
-            st.setdefault("missing_count", {}).pop(inst, None)
+            st.setdefault("missing_count", {}).pop(inst, None); st["positions"][inst].pop("fallback_no_position", None)  # S3.13: 仓恢复可见清51169标记
             _lp = live_by_inst[inst]; _lm = st["positions"][inst]  # S3.10: 老仓回填开仓价/张数
             if not _lm.get("price") and _lp.get("avgPx"): _lm["price"] = float(_lp["avgPx"]); _lm["entry"] = float(_lp["avgPx"])
             if not _lm.get("sz") and _lp.get("pos"): _lm["sz"] = abs(float(_lp["pos"]))
@@ -715,11 +715,15 @@ def scan_once():
                             _pc2 = CFG["plans"][_m["plan"]]; _mar2 = float(_m.get("margin_est") or 0)
                             _line2 = min(_pc2["hard_cut_usdt"], _mar2 * _pc2["hard_cut_margin_pct"]) if _mar2 else _pc2["hard_cut_usdt"]
                             log({"action":"missing_position_upl_est","inst":inst,"upl_est":round(_upl,2),"hard_line":round(_line2,2)})
-                            if _upl <= -_line2:
+                            if _upl <= -_line2 and not _m.get("fallback_no_position"):  # S3.13: 51169后停重试兜底,转平仓历史确认
                                 close(inst, _m["side"], abs(float(_m.get("sz") or 0)))
                                 log({"action":"missing_position_fallback_close","inst":inst,"upl_est":round(_upl,2)})
                     except Exception as e:
-                        log({"action":"missing_fallback_error","inst":inst,"error":str(e)[:150]})
+                        if "51169" in str(e):  # S3.13: 无仓可平(TP/SL已触发或仓已不存在),停兜底重试并立即转平仓历史确认入账
+                            _m["fallback_no_position"] = True; mc[inst] = max(int(mc.get(inst,0)), 10)
+                            log({"action":"missing_fallback_no_position","inst":inst,"error":str(e)[:150]})
+                        else:
+                            log({"action":"missing_fallback_error","inst":inst,"error":str(e)[:150]})
                 continue
             meta = st["positions"][inst]; cand = []
             try:
@@ -757,11 +761,15 @@ def scan_once():
                         _pc2 = CFG["plans"][_m["plan"]]; _mar2 = float(_m.get("margin_est") or 0)
                         _line2 = min(_pc2["hard_cut_usdt"], _mar2 * _pc2["hard_cut_margin_pct"]) if _mar2 else _pc2["hard_cut_usdt"]
                         log({"action":"missing_position_upl_est","inst":inst,"upl_est":round(_upl,2),"hard_line":round(_line2,2),"missing_count":mc.get(inst,0)})
-                        if _upl <= -_line2:
+                        if _upl <= -_line2 and not _m.get("fallback_no_position"):  # S3.13: 同上
                             close(inst, _m["side"], abs(float(_m.get("sz") or 0)))
                             log({"action":"missing_position_fallback_close","inst":inst,"upl_est":round(_upl,2)})
                 except Exception as e:
-                    log({"action":"missing_fallback_error","inst":inst,"error":str(e)[:150]})
+                    if "51169" in str(e):  # S3.13: 同上,keep_tracking下也不再每轮重试拒单
+                        _m["fallback_no_position"] = True
+                        log({"action":"missing_fallback_no_position","inst":inst,"error":str(e)[:150]})
+                    else:
+                        log({"action":"missing_fallback_error","inst":inst,"error":str(e)[:150]})
                 continue
             st["cooldown_until"][inst] = time.time() + 600  # S3.2缺失确认后冷却10分钟防叠仓重开
             mc.pop(inst, None); del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); st.get("add_done",{}).pop(inst,None); st.get("pocket_done",{}).pop(inst,None)

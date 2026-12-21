@@ -1,3 +1,4 @@
+# S3.2 紧急修NEAR叠仓复发(12:30-12:53每约90秒重开100保证金):持仓接口漏报3轮即删跟踪且无历史候选也删,导致重开叠加。改:连续10轮缺失才确认;无positions-history候选不删跟踪(上限30轮);缺失确认平仓后该币冷却10分钟防重开。仅模拟。
 # S3.1 交易次数上限(手续费复盘:南345开仓名义28.9万=本金1900倍,费用吞噬毛利):滚动1小时开仓上限南6次(20点发力期10次)/北10次,达上限本轮停开只管理持仓。仅模拟。
 # S3.0 南失败复盘版(2026-12-21 12:00南139/200未达标):错误=①小基数120%部署50倍单笔大亏吃掉利润 ②胜率约46%均亏>均盈 ③过度交易345开仓/硬砍202次手续费与横跳 ④同向堆仓急跌重创 ⑤喂亏损币ETH/BTC/DOT合计约-56却不集中赢家DOGE/SOL/BCH ⑥落袋太小赢家被截断 ⑦叠仓重复记账bug。
 # S3.0修正:南池只留赢家DOGE/SOL/BCH/XRP/LTC/ADA(砍ETH/BTC/DOT),5仓集中,同向封顶75->65%,信号门槛0.0005->0.0012减过度交易,浮盈10%先落1/4,硬砍1.8/6.5%;20:00-22:00发力期(用户提示大幅震荡)风险预算4->5%、门槛放宽0.0008吃波动。北不变。仅模拟。
@@ -25,7 +26,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.1"
+VERSION = "S3.2"
 
 DEFAULTS = {
     "simulated": True,
@@ -93,7 +94,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.1"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.2"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -597,11 +598,10 @@ def scan_once():
         if inst not in live_by_inst and not DRY:
             # S2.8: 持仓接口间歇漏报,连续3轮缺失才确认平仓,期间保留跟踪防重开叠仓
             mc = st.setdefault("missing_count", {}); mc[inst] = int(mc.get(inst, 0)) + 1
-            if mc[inst] < 3:
+            if mc[inst] < 10:
                 log({"action": "position_missing_unconfirmed", "inst": inst, "missing_count": mc[inst]})
                 continue
-            mc.pop(inst, None)
-            meta = st["positions"][inst]
+            meta = st["positions"][inst]; cand = []
             try:
                 hist = http("GET", f"/api/v5/account/positions-history?instType=SWAP&instId={inst}&limit=10", private=True)
                 counted = set(st.setdefault("counted_pos_ids", []))
@@ -624,8 +624,10 @@ def scan_once():
                             register_hard_cut(st, inst, meta["plan"], meta["side"], "stop_loss_close")
             except Exception as e:
                 log({"action": "realized_lookup_error", "inst": inst, "error": str(e)})
-            st["cooldown_until"].pop(inst, None)  # S2.5: 普通平仓零冷却滚动;硬砍币走hard_cut_history同向冷却(南5/北15分钟)
-            del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); st.get("add_done",{}).pop(inst,None); st.get("pocket_done",{}).pop(inst,None)  # S2.7平仓清加仓/落袋标记,重开可再触发
+            if not locals().get("cand") and mc.get(inst,0) < 30:
+                log({"action":"position_missing_keep_tracking","inst":inst,"missing_count":mc.get(inst,0)}); continue
+            st["cooldown_until"][inst] = time.time() + 600  # S3.2缺失确认后冷却10分钟防叠仓重开
+            mc.pop(inst, None); del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); st.get("add_done",{}).pop(inst,None); st.get("pocket_done",{}).pop(inst,None)
 
     # S2.1急跌快速硬砍预检: 先把所有仓硬砍查完再做轮动/趋势等慢调用, 防FIL式单笔-61远超硬砍线
     for inst, meta in list(st["positions"].items()):
@@ -976,13 +978,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.2"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.1"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.2"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

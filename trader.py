@@ -1,3 +1,5 @@
+# S3.0 南失败复盘版(2026-12-21 12:00南139/200未达标):错误=①小基数120%部署50倍单笔大亏吃掉利润 ②胜率约46%均亏>均盈 ③过度交易345开仓/硬砍202次手续费与横跳 ④同向堆仓急跌重创 ⑤喂亏损币ETH/BTC/DOT合计约-56却不集中赢家DOGE/SOL/BCH ⑥落袋太小赢家被截断 ⑦叠仓重复记账bug。
+# S3.0修正:南池只留赢家DOGE/SOL/BCH/XRP/LTC/ADA(砍ETH/BTC/DOT),5仓集中,同向封顶75->65%,信号门槛0.0005->0.0012减过度交易,浮盈10%先落1/4,硬砍1.8/6.5%;20:00-22:00发力期(用户提示大幅震荡)风险预算4->5%、门槛放宽0.0008吃波动。北不变。仅模拟。
 # S2.9 南延续(用户2026-12-21 12:26拍板今晚22:00前继续冲200,南北同截止22:00);修TP/SL拒单51052/51053:按标记价校验方向并放宽最小距离TP0.6%/SL0.45%,拒单自动重算重试。仅模拟。
 # S2.8 紧急修复持仓接口漏报叠仓+重复记账(2026-12-21 10:50北虚增875假达标停开/南BCH叠仓):平仓须连续3轮缺失才确认,已实现按posId去重且uTime>开仓时间,开仓前复查该币实际持仓;一次性校正已实现回10:44可核实口径(南-10.47/北267.52),10:44后至升级前重复记账窗口剔除待对账。仅模拟。
 # S2.7 南强仓加仓(用户2026-12-21授权):南盈利>保证金10%且5m强趋势每仓加50%(加完单仓≤60),亏损绝不补;北延长至今晚22:00冲2000不停开,南12:00后只平仓/风控。仅模拟。
@@ -22,7 +24,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S2.9"
+VERSION = "S3.0"
 
 DEFAULTS = {
     "simulated": True,
@@ -70,11 +72,11 @@ if CFG["plans"]["beitianmen"].get("target", 0) < 2000:
     CFG["plans"]["beitianmen"]["target"] = 2000
 CFG["plans"]["beitianmen"]["budget"] = max(CFG["plans"]["beitianmen"].get("budget",0), 1260)
 # S1.8币池对调强制生效(旧config coins不覆盖): 南主流25-35倍, 北小币50-75倍, 目标北2000南200不变
-CFG["plans"]["nantianmen"]["coins"] = ["SOL", "DOGE", "XRP", "ADA", "LTC", "BCH", "BTC", "ETH", "DOT"]  # S2.4南扩池强制,旧config不覆盖
+CFG["plans"]["nantianmen"]["coins"] = ["DOGE", "SOL", "BCH", "XRP", "LTC", "ADA"]  # S3.0南只留赢家币,砍ETH/BTC/DOT
 CFG["plans"]["beitianmen"]["coins"] = ["OP", "NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "INJ", "FIL", "AVAX"]
 # S1.9北小币风控强制: 单仓保证金封顶200, 杠杆封顶35(防NEAR爆亏), 旧config不覆盖
 _b=CFG["plans"]["beitianmen"]; _b["max_margin_per_position"]=min(_b.get("max_margin_per_position",200),200); _b["leverage"]=min(_b.get("leverage",35),35); _b["strong_leverage"]=min(_b.get("strong_leverage",35),35); _b["same_dir_cap"]=0.65; _b["hard_cut_usdt"]=8; _b["hard_cut_margin_pct"]=0.06  # S2.1急跌教训: 北同向封顶85%->65%, 硬砍10/8%->8/6%
-_n=CFG["plans"]["nantianmen"]; _n["same_dir_cap"]=0.75; _n["hard_cut_usdt"]=1.6; _n["hard_cut_margin_pct"]=0.06; _n["leverage"]=35; _n["strong_leverage"]=50; _n["deploy_pct"]=1.2; _n["budget"]=max(_n.get("budget",0),180); _n["max_positions"]=6; _n["max_margin_per_position"]=60; _n["strong_score"]=0.006; _n["min_score"]=0.0005  # S2.4南发力强制,北不变  # S2.4南同向75%硬砍1.6/6%
+_n=CFG["plans"]["nantianmen"]; _n["same_dir_cap"]=0.65; _n["hard_cut_usdt"]=1.8; _n["hard_cut_margin_pct"]=0.065; _n["leverage"]=35; _n["strong_leverage"]=50; _n["deploy_pct"]=1.2; _n["budget"]=max(_n.get("budget",0),180); _n["max_positions"]=5; _n["max_margin_per_position"]=60; _n["strong_score"]=0.006; _n["min_score"]=0.0012  # S2.4南发力强制,北不变  # S2.4南同向75%硬砍1.6/6%
 DRY = bool(CFG.get("dry_run", True))
 KEYS_OK = all(CFG.get(k) and "填" not in str(CFG.get(k)) for k in ("api_key", "secret_key", "passphrase"))
 
@@ -90,7 +92,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.9"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.0"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -434,7 +436,7 @@ def move_sl_to_breakeven(inst, meta, p):
         return False
 
 
-NAN_COINS = {"BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LTC", "BCH", "DOT"}  # S2.4南扩池,北池币归北零重叠
+NAN_COINS = {"SOL", "XRP", "DOGE", "ADA", "LTC", "BCH"}  # S2.4南扩池,北池币归北零重叠
 def adopt_orphans(st, live):
     """S1.3 接管孤儿仓：全部持仓里不在state的，按新币池归属（主流5币→南，小币→北）
     写入state，peak=当前浮盈，之后正常高点落袋/硬砍/保本止损。每轮扫盘都查，
@@ -744,7 +746,7 @@ def scan_once():
         else: line1,line2,peak_min=0.7,0.5,plan_cfg["take_profit_min_usdt"]
         trigger = None
         # 浮盈达保证金15%先落1/4揣兜(每仓一次)
-        if margin and upl>=margin*0.12 and not st.setdefault("pocket_done",{}).get(inst):
+        if margin and upl>=margin*(0.10 if meta["plan"]=="nantianmen" else 0.12) and not st.setdefault("pocket_done",{}).get(inst):
             trigger=(0,0.25)
         elif peak >= peak_min and upl > 0:
             if stage == 0 and upl <= peak * line1:
@@ -816,7 +818,8 @@ def scan_once():
                 cands.append(signal(inst))
             except Exception as e:
                 log({"action": "signal_error", "inst": inst, "error": str(e)})
-        _eff_min, _choppy = effective_min_score(plan_name, [c["score"] for c in cands], pc.get("min_score", 0))
+        _base_min = 0.0008 if (plan_name=="nantianmen" and datetime.datetime.now().hour>=20) else pc.get("min_score", 0)  # S3.0 20点发力期放宽门槛
+        _eff_min, _choppy = effective_min_score(plan_name, [c["score"] for c in cands], _base_min)
         if plan_name == "nantianmen":
             # S2.6: 南冷却币多时放宽信号门槛补仓,防只剩2仓部署不足;北不放宽
             _cooled = south_cooled_count(st, pc)
@@ -916,7 +919,8 @@ def scan_once():
             # S2.3风险预算: 单笔计划亏损 北<=权益2.5% 南<=3%(模拟冲刺), 保证金=风险/(止损%*杠杆)封顶
             _lev=pc.get("strong_leverage",pc["leverage"]) if abs(sig["score"])>=pc.get("strong_score",9) else pc["leverage"]
             _sl=min(max(sig["atr_pct"]*1.0,0.0035),0.7/_lev)
-            _risk=equity_now*(0.025 if plan_name=="beitianmen" else 0.04)  # S2.4南4%北2.5%不变  # 模拟冲刺版; 实盘收紧到1.5%/2%
+            _power = plan_name=="nantianmen" and datetime.datetime.now().hour>=20
+            _risk=equity_now*(0.025 if plan_name=="beitianmen" else 0.05 if _power else 0.04)  # S2.4南4%北2.5%不变  # 模拟冲刺版; 实盘收紧到1.5%/2%
             _cap=_risk/(_sl*_lev) if _sl and _lev else margin
             if margin>_cap:
                 log({"action":"risk_budget_cap","plan":plan_name,"inst":sig["inst"],"margin_before":round(margin,2),"margin_after":round(_cap,2),"risk_budget":round(_risk,2)})
@@ -964,13 +968,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.9"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.9"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

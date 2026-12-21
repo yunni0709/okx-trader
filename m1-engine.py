@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.30"
+ENGINE_VERSION = "M1-1.31"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -184,8 +184,8 @@ class SafeLedger(Ledger):
                               "plan": item.get("plan"), "inst": item["inst"],
                               "attempts": item["attempts"]})
                     continue
-                if item["attempts"] >= 300:
-                    # 用户下令删历史旧pending：卡300轮以上匹配不上直接丢弃，不估算入账
+                if item["attempts"] >= 150:
+                    # 用户下令删历史旧pending：卡150轮以上匹配不上直接丢弃，不估算入账
                     self.st["pending_realized"].remove(item)
                     self.log({"action": "pending_old_drop_user_order",
                               "plan": item.get("plan"), "inst": item["inst"],

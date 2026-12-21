@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.0"
+ENGINE_VERSION = "M2-2.1"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -403,6 +403,38 @@ class Engine:
                 continue
             mc = self.st["missing_count"]
             mc[inst] = int(mc.get(inst, 0)) + 1
+            # M2-2.1漏报单币复查:全量接口漏报时单币查询常能找回(NEAR missing 7轮);
+            # 找回即恢复live跟踪,查空且无成交记录=从未成交,清跟踪不排pending防卡账。
+            if mc[inst] >= 3:
+                try:
+                    single = self.client.positions(inst)
+                except Exception:
+                    single = None
+                if single:
+                    lp = single[0]
+                    if lp.get("posId"):
+                        meta["pos_id"] = lp["posId"]
+                    mc.pop(inst, None)
+                    meta.pop("fallback_no_position", None)
+                    self.log({"action": "unverified_recovered_single_check",
+                              "inst": inst, "plan": meta.get("plan")})
+                    continue
+                if single == [] and mc[inst] >= MISSING_CONFIRM_ROUNDS and not meta.get("fallback_no_position"):
+                    opened_ms = _iso_ms(meta.get("opened_at"))
+                    try:
+                        fills = self.client.request(
+                            "GET", f"/api/v5/trade/fills?instType=SWAP&instId={inst}&limit=20",
+                            private=True) or []
+                    except Exception:
+                        fills = None
+                    if fills is not None and not any(
+                            int(f.get("ts") or 0) >= opened_ms for f in fills):
+                        self.log({"action": "open_never_filled_drop_tracking",
+                                  "inst": inst, "plan": meta.get("plan"),
+                                  "missing_count": mc[inst]})
+                        self.st["cooldown_until"][inst] = time.time() + 30
+                        self.drop_tracking(inst)
+                        continue
             if meta.get("fallback_no_position") and mc[inst] >= MISSING_CONFIRM_ROUNDS:
                 self.confirm_closed(inst, meta, "no_position_51169")
             elif mc[inst] >= MISSING_CONFIRM_ROUNDS:
@@ -696,7 +728,8 @@ class Engine:
         return True
 
     def _record_open(self, plan_name, inst):
-        self.st["open_history"].setdefault(plan_name, []).append(time.time())
+        # M2-2.1令牌单计:尝试已在_open_plan计数一次,成功不得再计
+        # (旧双计致南4笔成功=8触硬顶,硬顶实际腰斩)
         self.st["last_open_ts"][plan_name + ":" + inst] = time.time()
         self.st.setdefault("coin_open_ts", {}).setdefault(inst, []).append(time.time())
 
@@ -1155,12 +1188,24 @@ class Engine:
         for _i,_m in self.st["positions"].items():
             if _m["plan"]==plan_name:
                 _held_side[_m["side"]]=_held_side.get(_m["side"],0)+float(_m.get("margin_est") or 0)
-        _held_total=sum(_held_side.values())
-        if _held_total>0:
-            cands=[c for c in cands if _held_side.get(c["side"],0)/_held_total < 0.65
-                   or len(_held_side)<1]
+        # M2-2.1同向封顶分母=部署预算而非已持保证金:单仓时已持占比恒100%,
+        # 旧口径把后续同向候选全滤掉致北1/5仓闲置。封顶50%预算仍由
+        # same_dir_scales在chosen分配时执行。
+        if _held_side:
+            cands=[c for c in cands
+                   if _held_side.get(c["side"],0) < budget_total*plan["same_dir_cap"]]
         chosen = cands[:slots]
         if not chosen:
+            # 闲置可审计:空槽>=2且无候选时5分钟一条诊断,分清门槛/同向/冷却
+            _dk = "no_cand_diag_ts"
+            if slots >= 2 and time.time() - float(self.st.get(_dk, {}).get(plan_name, 0)) >= 300:
+                self.st.setdefault(_dk, {})[plan_name] = time.time()
+                self.log({"action": "open_no_candidates_diag", "plan": plan_name,
+                          "slots": slots, "plan_coins": len(plan_coins),
+                          "held_side_margin": {k: round(v, 1) for k, v in _held_side.items()},
+                          "budget_total": round(budget_total, 1),
+                          "min_score": round(min_score, 6),
+                          "scan_top": [r["coin"] for r in scan[:4]]})
             return
         weights = WEIGHTS[:len(chosen)]
         by_side = {}
@@ -1169,6 +1214,17 @@ class Engine:
         scales = same_dir_scales(by_side, plan["same_dir_cap"])
         hist = [t for t in self.st["open_history"].get(plan_name, [])
                 if time.time() - t < 3600]
+        if not self.st.setdefault("token_dedup_done", {}).get(plan_name):
+            # 2.0双计遗留:尝试与成功时间戳成对(<3s)只留一个,一次性迁移
+            dedup=[]
+            for t in sorted(hist):
+                if not dedup or t-dedup[-1] >= 3:
+                    dedup.append(t)
+            if len(dedup) != len(hist):
+                self.log({"action": "token_history_deduped", "plan": plan_name,
+                          "before": len(hist), "after": len(dedup)})
+            hist = dedup
+            self.st["token_dedup_done"][plan_name] = True
         self.st["open_history"][plan_name] = hist
         for sig, w in zip(chosen, weights):
             if time.time() > deadline_ts:

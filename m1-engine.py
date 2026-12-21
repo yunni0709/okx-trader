@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.44"
+ENGINE_VERSION = "M2-2.0"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -22,7 +22,7 @@ def _validate_update_payload_m2(payload):
     if not (v.startswith("M1-") or v.startswith("M2-")) or "m1-engine.py" not in url:
         return False, "not an M1/M2 engine update"
     return True, "ok"
-_updater_module.validate_update_payload = _validate_update_payload_m2  # M1-1.44桥接:放行M2-2.0
+_updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
 # M1-1.5 南仓扩池+冷却缩短（用户授权云泥判断）：南池6→10个主流币，
 # 新增 TRX/DOT/ATOM/UNI（与北池不重叠；BTC/ETH 历史拖累且波动低不加）。
@@ -48,8 +48,8 @@ PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
 # 赢家放跑：先落袋门槛南10%->18%北12%->20%，回落线放宽(强0.6/0.4->0.45/0.3)，分批比例减小。
 for _pn in PLANS.values():
     _pn["same_dir_cap"] = 0.50
-PLANS["beitianmen"].update(open_cap_hour=16, pocket_quarter_pct=0.15, leverage=100, strong_leverage=100, max_margin=900, coins=["ETH"], max_positions=1)
-PLANS["nantianmen"].update(open_cap_hour=12, pocket_quarter_pct=0.12)
+PLANS["beitianmen"].update(open_cap_hour=10, pocket_quarter_pct=0.15, leverage=25, strong_leverage=25, max_margin=120, add_cap=120, max_positions=5, coins=["NEAR","ENA","LINK","ARB","SUI","PEPE","WIF","FIL","AVAX"])  # M2撤销ETH100x实验,恢复原条件
+PLANS["nantianmen"].update(open_cap_hour=8, pocket_quarter_pct=0.12)
 PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != "UNI"]
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
@@ -61,7 +61,7 @@ PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != 
 # 不能南北同持，归属按实际开仓计划记，北自动避开已持币）。
 STOCK_TOKENS = {"BTC", "ETH", "NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL",
     "SOXL", "SOXS", "SNDK", "MU", "SKHYNIX", "COIN", "MSTR", "HOOD",
-    "LIT", "PLTR", "AMD", "INTC", "NFLX", "BABA", "PDD", "NIO", "XPEV", "LI"}
+    "LIT", "SNXX", "TON", "UNI", "PLTR", "AMD", "INTC", "NFLX", "BABA", "PDD", "NIO", "XPEV", "LI"}
 
 def rank_universe(tickers, exclude_coins):
     rows = []
@@ -146,8 +146,12 @@ class SafeLedger(Ledger):
                 continue
             if item.get("pos_id") and str(item["pos_id"]) in counted:
                 self.st["pending_realized"].remove(item)
+                _h=[h for h in hist_rows if str(h.get("posId") or "")==str(item.get("pos_id"))]
                 self.log({"action": "pending_already_counted_drop",
-                          "plan": item.get("plan"), "inst": item["inst"]})
+                          "plan": item["plan"], "inst": item["inst"],
+                          "realized_pnl": float(_h[0].get("realizedPnl") or 0) if _h else None,
+                          "fee": round(abs(float(_h[0].get("fee") or 0)),4) if _h else None,
+                          "amount_status": "已入账金额回传" if _h else "金额未回传"})
                 continue
             opened_ms = _iso_ms(item.get("opened_at"))
             queued_ms = _iso_ms(item.get("queued_at"))
@@ -198,7 +202,9 @@ class SafeLedger(Ledger):
                     self.st["pending_realized"].remove(item)
                     self.log({"action": "pending_duplicate_all_counted_drop",
                               "plan": item.get("plan"), "inst": item["inst"],
-                              "attempts": item["attempts"]})
+                              "attempts": item["attempts"],
+                              "realized_pnl": round(sum(float(h.get("realizedPnl") or 0) for h in same),4),
+                              "amount_status": "已入账金额回传"})
                     continue
                 if item["attempts"] >= 150:
                     # 用户下令删历史旧pending：卡150轮以上匹配不上直接丢弃，不估算入账
@@ -254,7 +260,7 @@ class Engine:
     def log(self, obj):
         # 每笔真实手续费同步进累计（入账行已单独计，防重复）
         try:
-            if obj.get("fee") and obj.get("plan") and obj.get("action") != "pending_realized_booked":
+            if obj.get("fee") and obj.get("plan") and obj.get("action") != "pending_realized_booked" and obj.get("fee_source") != "estimated":
                 fees = self.st.setdefault("fees", {})
                 fees[obj["plan"]] = round(fees.get(obj["plan"], 0) + abs(float(obj["fee"])), 4)
         except Exception:
@@ -347,7 +353,7 @@ class Engine:
             mom1 = 0.0
         mtf_add = t1d * 1.5 + t1h * 2 + t30 * 1.5 + mom1 * 1.0   # S3.3 多周期权重
         sig = signal_from_candles(rows, mtf_add)
-        sig.update(inst=inst, trend_1h=t1h,
+        sig.update(inst=inst, ts=time.time(), trend_1h=t1h,
                    mtf={"1d": round(t1d, 5), "1h": round(t1h, 5),
                         "30m": round(t30, 5), "1m_mom": round(mom1, 5)})
         try:
@@ -497,7 +503,11 @@ class Engine:
 
     # ---- 下单 ----
     def order_body(self, inst, side, sz, reduce_only=False, attach=None, plan_name=""):
-        spec = self.instrument(inst)
+        try:
+            spec = self.instrument(inst)
+        except Exception:
+            if not reduce_only: raise
+            spec = {"lotSz": "0.00000001"}  # 平仓不因规格查询失败卡死
         body = {"instId": inst, "tdMode": "isolated",
                 "side": ("sell" if side == "long" else "buy") if reduce_only
                         else ("buy" if side == "long" else "sell"),
@@ -587,7 +597,19 @@ class Engine:
         if actual:
             self.log({"action": "open_skip_actual_position_exists", "inst": inst})
             return False
+        if time.time() - float(sig.get("ts") or 0) > 90:
+            self.log({"action": "open_skip_stale_signal", "inst": inst}); return False
         spec = self.instrument(inst)
+        # M2合约硬闸(LIT爆仓根源):参数缺失/状态异常一律fail-closed不下单
+        try:
+            _ct=float(spec["ctVal"])*float(spec.get("ctMult") or 1)
+            _lot,_min,_tick=float(spec["lotSz"]),float(spec["minSz"]),float(spec["tickSz"])
+            _state=str(spec.get("state") or "live")
+        except Exception:
+            self.log({"action": "open_skip_instrument_params_unknown", "inst": inst}); return False
+        if _ct<=0 or _lot<=0 or _min<=0 or _tick<=0 or _state!="live":
+            self.log({"action": "open_skip_instrument_params_invalid", "inst": inst,
+                      "ctVal": spec.get("ctVal"), "state": _state}); return False
         max_lev = int(float(spec.get("lever") or leverage))
         leverage = self.set_leverage_ladder(inst, min(leverage, max_lev), side)
         ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
@@ -607,6 +629,13 @@ class Engine:
                 "sz": round(sz, 8), "margin_est": round(sz * price * ct / leverage, 2),
                 "notional": round(sz * price * ct, 2), "leverage": leverage,
                 "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5)}
+        # 名义价值校验:实际名义须≈保证金x杠杆,偏离>25%或超单仓上限1.05倍拒单
+        if (abs(meta["notional"]-margin*leverage) > margin*leverage*0.25
+                or meta["margin_est"] > plan["max_margin"]*1.05):
+            self.log({"action": "open_skip_notional_mismatch", "plan": plan_name,
+                      "inst": inst, "notional": meta["notional"],
+                      "expected": round(margin*leverage,2),
+                      "margin_est": meta["margin_est"]}); return False
         min_margin = 20 if plan_name == "beitianmen" else 5
         if meta["margin_est"] < min_margin:
             self.log({"action": "open_skip_margin_below_floor", "plan": plan_name,
@@ -660,9 +689,10 @@ class Engine:
                 raise
         self.st["positions"][inst] = meta
         self._record_open(plan_name, inst)
+        _fee,_src=self._fee_with_source(inst, meta["margin_est"], leverage)
         self.log({"action": "open", "plan": plan_name, "inst": inst, "side": side,
                   "margin_est": meta["margin_est"], "leverage": leverage, "tp": tp, "sl": sl,
-                  "fee": self._recent_fee(inst, meta["margin_est"], leverage)})
+                  "fee": _fee, "fee_source": _src})
         return True
 
     def _record_open(self, plan_name, inst):
@@ -670,6 +700,22 @@ class Engine:
         self.st["last_open_ts"][plan_name + ":" + inst] = time.time()
         self.st.setdefault("coin_open_ts", {}).setdefault(inst, []).append(time.time())
 
+    def _fee_with_source(self, inst, margin=None, leverage=None):
+        """返回(手续费,来源):真实成交=real,查不到按taker0.05%推算=estimated。"""
+        try:
+            rows = self.client.request(
+                "GET", f"/api/v5/trade/fills?instType=SWAP&instId={inst}&limit=5",
+                private=True)
+            now_ms = time.time() * 1000
+            fees = [float(r.get("fee") or 0) for r in rows
+                    if now_ms - float(r.get("ts") or 0) < 120000]
+            if fees:
+                return round(sum(fees), 6), "real"
+        except Exception:
+            pass
+        if margin and leverage:
+            return -round(float(margin) * float(leverage) * 0.0005, 6), "estimated"
+        return None, "estimated"
     def _recent_fee(self, inst, margin=None, leverage=None):
         """查最近成交手续费；查不到按欧易 taker 0.05% 推算（保证金×杠杆×0.0005）。"""
         try:
@@ -693,8 +739,9 @@ class Engine:
         sz = sz or float(meta.get("sz") or 0)
         self.client.order(self.order_body(inst, meta["side"], sz, reduce_only=True,
                                           plan_name=meta["plan"]))
+        _fee,_src=self._fee_with_source(inst, meta.get("margin_est"), meta.get("leverage"))
         self.log({"action": "close", "inst": inst, "plan": meta["plan"], "reason": reason,
-                  "sz": sz, "fee": self._recent_fee(inst)})
+                  "sz": sz, "fee": _fee, "fee_source": _src})
 
     # ---- 持仓管理：硬砍/落袋/加仓/轮动 ----
     def manage_positions(self, live_by):
@@ -708,6 +755,19 @@ class Engine:
             margin = float(p.get("margin") or meta.get("margin_est") or 0)
             if p.get("posId"):
                 meta["pos_id"] = p["posId"]
+            _notional=float(p.get("notionalUsd") or 0); _exp=float(meta.get("notional") or 0)
+            if (_exp and _notional > _exp*1.2) or margin > plan["max_margin"]*1.5:
+                # LIT类:实际仓位远超预期立即平仓+拉黑,防合约乘数误读爆仓
+                try:
+                    self.close_position(inst, meta, "margin_deviation_abort", abs(float(p["pos"])))
+                except Exception:
+                    continue
+                bad=self.st.setdefault("untradable_coins",[])
+                if inst.split("-")[0] not in bad: bad.append(inst.split("-")[0])
+                self.log({"action":"margin_deviation_abort_blacklist","inst":inst,
+                          "plan":meta["plan"],"notional":_notional,"expected":_exp,"margin":margin})
+                self.ledger.queue(inst, meta, est_pnl=upl, reason="margin_deviation_abort")
+                self.drop_tracking(inst); live_by.pop(inst,None); continue
             if 0 < margin < 1.0:
                 # 粉尘仓（如 INJ 保证金0.057）占仓位无贡献，清掉释放槽位
                 try:
@@ -869,12 +929,13 @@ class Engine:
             if "51169" in str(e):
                 self.confirm_closed(inst, meta, "no_position_51169", upl)
             return False
+        _pfee,_psrc=self._fee_with_source(inst, meta.get("margin_est"), meta.get("leverage"))
         meta["sz"] = round(sz - close_sz, 8)
         meta["last_pocket_ts"] = time.time()
         # M1-1.1：部分落袋不排 pending（旧逻辑错配历史入账）；全平后一次入账
         self.log({"action": reason, "inst": inst, "plan": meta["plan"],
                   "close_sz": close_sz, "remaining_sz": meta["sz"], "upl": upl,
-                  "fee": self._recent_fee(inst),
+                  "fee": _pfee, "fee_source": _psrc,
                   "realized_deferred_to_full_close": True})
         return True
 
@@ -898,6 +959,9 @@ class Engine:
         self.st["hard_cut_history"][inst] = {
             "streak": streak, "last_ts": now, "side": meta["side"],
             "until": now + plan["hard_cut_cooldown_s"]}
+        # M2亏损币不反复重投:硬砍后同币冷却北30m/南10m(两方向),连砍>=2拉黑4h
+        _cd = 14400 if streak>=2 else (1800 if meta["plan"]=="beitianmen" else 600)
+        self.st["cooldown_until"][inst] = max(float(self.st["cooldown_until"].get(inst,0)), now+_cd)
 
     # ---- 开仓决策 ----
     def equity(self, plan_name, live_by):
@@ -972,8 +1036,11 @@ class Engine:
         if time.time() > deadline_ts:
             self.log({"action": "cycle_budget_skip_open", "plan": plan_name}); return
         _, eq_live, eq_est = self.equity(plan_name, live_by)
-        if eq_est <= plan["fail_line"]:
-            self.log({"action": "fail_line_hit", "plan": plan_name, "equity_live": round(eq_live, 2)})
+        if eq_est <= plan["fail_line"] or plan_name in self.st.get("fail_line_plans",[]):
+            _last=float(self.st.setdefault("fail_line_log_ts",{}).get(plan_name,0))
+            if time.time()-_last>=600:  # 同状态限频10分钟,防fail_line刷屏污染明细
+                self.st["fail_line_log_ts"][plan_name]=time.time()
+                self.log({"action": "fail_line_hit", "plan": plan_name, "equity_live": round(eq_live, 2)})
             return
         if eq_est >= plan["target"]:
             self.log({"action": "target_hit_stop_opening", "plan": plan_name})
@@ -1006,7 +1073,9 @@ class Engine:
             return
         power = plan_name == "nantianmen" and hour >= POWER_HOUR
         min_score = POWER_MIN_SCORE if power else plan["min_score"]
-        if slots >= 2:
+        if slots >= 3:
+            min_score *= 0.35
+        elif slots >= 2:
             min_score *= 0.5
         # 尺度自适应（用户2026-12-21：不断尝试调整、别卡死）：
         # 每10分钟看一次：有空槽却开得太少→门槛放松15%；开满上限→收紧15%。
@@ -1037,11 +1106,11 @@ class Engine:
             if time.time() < self.st["cooldown_until"].get(inst, 0):
                 continue
             last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
-            if time.time() - last_open < SAME_COIN_COOLDOWN_S:
+            if time.time() - last_open < (300 if plan_name=="beitianmen" else 120):
                 continue
             coin_opens = [t for t in self.st.get("coin_open_ts", {}).get(inst, [])
                           if time.time() - t < 4 * 3600]
-            if len(coin_opens) >= 4:
+            if len(coin_opens) >= 3:
                 continue
             rec = self.st["hard_cut_history"].get(inst, {})
             try:
@@ -1082,6 +1151,14 @@ class Engine:
         if plan_name == "beitianmen" and cands and \
                 max(abs(c["score"]) for c in cands) < 0.006:
             cands = [c for c in cands if abs(c["score"]) >= 0.0015]
+        _held_side={}
+        for _i,_m in self.st["positions"].items():
+            if _m["plan"]==plan_name:
+                _held_side[_m["side"]]=_held_side.get(_m["side"],0)+float(_m.get("margin_est") or 0)
+        _held_total=sum(_held_side.values())
+        if _held_total>0:
+            cands=[c for c in cands if _held_side.get(c["side"],0)/_held_total < 0.65
+                   or len(_held_side)<1]
         chosen = cands[:slots]
         if not chosen:
             return
@@ -1096,9 +1173,11 @@ class Engine:
         for sig, w in zip(chosen, weights):
             if time.time() > deadline_ts:
                 return
-            if slots < 2 and not quality_gate(plan, len(hist), sig["score"], hour):
-                self.log({"action": "open_rate_cap_weak_skip", "plan": plan_name,
-                          "inst": sig["inst"], "opens_last_hour": len(hist)})
+            if len(hist) >= plan["open_cap_hour"]:
+                # M2令牌桶硬顶:强信号/空槽都不绕过(旧slots>=2完全绕过致南36次/时)
+                self.log({"action": "open_rate_cap_hard_skip", "plan": plan_name,
+                          "inst": sig["inst"], "opens_last_hour": len(hist),
+                          "cap": plan["open_cap_hour"]})
                 continue
             lev = plan["strong_leverage"] if abs(sig["score"]) >= plan["strong_score"] \
                 else plan["leverage"]
@@ -1114,9 +1193,10 @@ class Engine:
                           "inst": sig["inst"], "margin": round(margin, 4),
                           "min_margin": min_margin})
                 continue
+            hist.append(time.time())  # 尝试即计数(含失败/拒单),口径与adapt一致
+            self.st["open_history"][plan_name] = hist
             try:
-                if self.open_position(plan_name, sig, margin, lev):
-                    hist.append(time.time())
+                self.open_position(plan_name, sig, margin, lev)
             except Exception as e:
                 self.st["cooldown_until"][sig["inst"]] = time.time() + 60
                 self._blacklist_untradable(sig["inst"], e)
@@ -1158,10 +1238,10 @@ class Engine:
                 "fees_cum": (self.st.get("fees") or {}).get(plan_name, 0),
                 "funding_cum": (self.st.get("funding") or {}).get(plan_name, 0),
                 "position_count": len(rows), "positions": rows}
-        snap = {"round": "M1", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
+        snap = {"round": "M2", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
                 "simulated": True, "dry_run": self.cfg.dry_run,
                 "live_positions": len(live), "tracked_positions": len(self.st["positions"]),
-                "pending_realized": len(self.st["pending_realized"]),
+                "pending_realized": len(self.st["pending_realized"]), "m2_started_at": self.st.get("m2_started_at"), "m1_archive_dir": self.st.get("m1_archive_dir"), "fail_line_plans": self.st.get("fail_line_plans",[]),
                 "hist_diag": getattr(self, "_hist_diag", {}),
                 "pending_items": [{"inst": q.get("inst"), "plan": q.get("plan"),
                                    "reason": q.get("reason"),
@@ -1184,6 +1264,11 @@ class Engine:
                 live = self.client.positions()
             live_by = {p["instId"]: p for p in live}
             if not self.cfg.dry_run:
+                if not self._m2_reset_once(live):
+                    self.last_snapshot=self.snapshot(live); self.store.save(self.st)
+                    return time.monotonic()-started
+                if self.st.pop("m2_just_reset",None):
+                    live=self.client.positions()
                 self.adopt_orphans(live)
                 # 历史查询每轮合并一次：pending 入账 + 漏报仓全平证据核对
                 need_history = bool(self.st["pending_realized"]) or any(
@@ -1242,6 +1327,7 @@ class Engine:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
                 self.reconcile_missing(live_by)
                 self.manage_positions(live_by)
+                self._enforce_fail_lines(live_by)
                 if self.close_only:
                     self.close_all(live_by)
                 elif not self.paused_open:
@@ -1271,6 +1357,98 @@ class Engine:
                           "payload_version": version})
                 return False
         return self.updater.apply_update(payload, code, target)
+    def _enforce_fail_lines(self, live_by):
+        """失败线触发立即平该计划全部仓+永久停开(旧版只log仍持仓)。"""
+        done=set(self.st.setdefault("fail_line_plans",[]))
+        for plan_name, plan in PLANS.items():
+            if plan_name in done: continue
+            eq_real, eq_live, _ = self.equity(plan_name, live_by)
+            unverified=[i for i,m in self.st["positions"].items()
+                        if m["plan"]==plan_name and i not in live_by]
+            if eq_live <= plan["fail_line"] and (not unverified or eq_real <= plan["fail_line"]):
+                self.log({"action":"fail_line_close_all","plan":plan_name,
+                          "equity_live":round(eq_live,2),"fail_line":plan["fail_line"]})
+                for inst, meta in list(self.st["positions"].items()):
+                    if meta["plan"]!=plan_name or inst not in live_by: continue
+                    try:
+                        self.close_position(inst, meta, "fail_line_close",
+                                            abs(float(live_by[inst]["pos"])))
+                        self.ledger.queue(inst, meta, est_pnl=float(live_by[inst].get("upl") or 0),
+                                          reason="fail_line_close")
+                        self.drop_tracking(inst); live_by.pop(inst,None)
+                    except Exception as e:
+                        self.errors.append({"inst":inst,"error":str(e)[:120]})
+                done.add(plan_name); self.st["fail_line_plans"]=sorted(done)
+    def _m2_reset_once(self, live):
+        """M2首次运行一次性推翻重开:归档旧state/快照/日志,平全部旧仓(含孤儿),
+        取消保护单,重置南150/北1000全新账本。平仓未确认空仓前不重置、下轮重试。"""
+        if self.st.get("m2_reset_done") or self.cfg.dry_run or not self.cfg.keys_ok:
+            return True
+        import shutil
+        ts=datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        arch=os.path.join(HERE,"archive",f"m1-archive-{ts}")
+        try:
+            os.makedirs(arch, exist_ok=True)
+            for src in (self.store.path, self.snapshot_path, self.log_path):
+                if os.path.exists(src):
+                    shutil.copyfile(src, os.path.join(arch, os.path.basename(src)))
+        except Exception as e:
+            self.log({"action":"m2_archive_failed","error":str(e)[:150]}); return False
+        # 取消全部挂单/保护单(best effort,失败记录不阻断平仓)
+        for path,body in (("/api/v5/trade/cancel-all-after",{"timeOut":"0"}),):
+            pass
+        try:
+            algos=[]
+            for ot in ("oco","conditional","trigger","move_order_stop"):
+                try: algos += self.client.request("GET",
+                    f"/api/v5/trade/orders-algo-pending?ordType={ot}",private=True) or []
+                except Exception: pass
+            if algos:
+                self.client.request("POST","/api/v5/trade/cancel-algos",
+                    [{"instId":a["instId"],"algoId":a["algoId"]} for a in algos if a.get("algoId")],
+                    private=True)
+                self.log({"action":"m2_algos_cancelled","count":len(algos)})
+        except Exception as e:
+            self.log({"action":"m2_algo_cancel_failed","error":str(e)[:150]})
+        for p in live:
+            inst=p["instId"]
+            meta=self.st["positions"].get(inst) or {
+                "plan":"beitianmen","side":"long" if float(p.get("pos") or 0)>0 else "short",
+                "sz":abs(float(p.get("pos") or 0)),"margin_est":float(p.get("margin") or 0),
+                "leverage":int(float(p.get("lever") or 25))}
+            if p.get("posSide") in ("long","short"): meta["side"]=p["posSide"]
+            try:
+                self.close_position(inst, meta, "m2_reset_close_all", abs(float(p["pos"])))
+            except OkxError as e:
+                if "51169" not in str(e):
+                    self.log({"action":"m2_reset_close_failed","inst":inst,"error":str(e)[:150]})
+                    return False
+            except Exception as e:
+                self.log({"action":"m2_reset_close_failed","inst":inst,"error":str(e)[:150]})
+                return False
+        try:
+            remain=self.client.positions()
+        except Exception:
+            return False
+        if remain:
+            self.log({"action":"m2_reset_wait_empty","remain":[r["instId"] for r in remain]})
+            return False
+        keep_sim=self.st.get("simulated_coins"); keep_bad=self.st.get("untradable_coins",[])
+        from .config_migrate import default_state
+        self.st=default_state()
+        self.st.update(m2_reset_done=True, m2_started_at=now_iso(),
+                       m1_archive_dir=arch, simulated_coins=keep_sim,
+                       untradable_coins=keep_bad, fail_line_plans=[])
+        self.ledger=SafeLedger(self.st, self.log)
+        self.recent=[]
+        try:
+            with open(self.log_path,"w",encoding="utf-8") as f: pass
+        except OSError: pass
+        self.st["m2_just_reset"]=True
+        self.log({"action":"m2_reset_done","archive":arch,
+                  "south_initial":150,"north_initial":1000})
+        self.store.save(self.st)
+        return True
     def close_all(self, live_by):
         for inst, meta in list(self.st["positions"].items()):
             p = live_by.get(inst)

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.10"
+ENGINE_VERSION = "M2-2.1"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -123,6 +123,30 @@ def _full_close_evidence(row, need_sz=None):
         return close_total >= float(need_sz) * 0.99
     return None
 
+def _counted_key(h):
+    # M2-2.1:OKX posId同币重开可复用(ALGO+19.94新仓与旧仓同posId被误判
+    # already_counted drop未入账)。去重键=posId@uTime,每笔全平历史唯一。
+    return f"{h.get('posId')}@{h.get('uTime')}"
+
+def _hist_counted(counted, h, opened_ms=0):
+    if _counted_key(h) in counted:
+        return True
+    # 旧版纯posId键:仅当历史不晚于本仓开仓才算旧交易已入账;
+    # 晚于开仓的新历史绝不因posId复用被丢弃。
+    if str(h.get("posId") or "") in counted:
+        return int(h.get("uTime") or 0) <= opened_ms
+    return False
+
+def _book_fee_delta(st, plan, inst, hist_fee):
+    # M2-2.1费用幂等:LINK历史总费3.0014=open费+close费,两行已入累计,
+    # booked再加总费=双记。只补未计差额(TP/SL无close行时补全额)。
+    pre = float(st.setdefault("fee_pre_counted", {}).pop(inst, 0) or 0)
+    delta = round(max(0.0, abs(float(hist_fee or 0)) - pre), 4)
+    if delta:
+        fees = st.setdefault("fees", {})
+        fees[plan] = round(fees.get(plan, 0) + delta, 4)
+    return delta
+
 class SafeLedger(Ledger):
     """M1-1.1 账本修复：部分落袋不单独入账；pending 只匹配全平历史。
 
@@ -162,17 +186,15 @@ class SafeLedger(Ledger):
                               "plan": item.get("plan"), "inst": item.get("inst")})
                 continue
             _stale_pos = False
-            if item.get("pos_id") and str(item["pos_id"]) in counted:
-                _hh=[h for h in hist_rows if str(h.get("posId") or "")==str(item.get("pos_id"))]
-                if _hh and int(_hh[0].get("uTime") or 0) <= _iso_ms(item.get("opened_at")):
-                    # M2-2.5:posId是上一笔同币交易的旧id(ASTS-0.72费入账亏不入账),
-                    # 历史早于本仓开仓=未入账,清旧posId走正常匹配,禁止already_counted误丢
-                    counted.discard(str(item["pos_id"]))
-                    self.st["counted_pos_ids"] = list(counted)[-500:]
-                    item["pos_id"] = None; _stale_pos = True
-            if not _stale_pos and item.get("pos_id") and str(item["pos_id"]) in counted:
+            _hh=[h for h in hist_rows if item.get("pos_id") and str(h.get("posId") or "")==str(item.get("pos_id"))
+                 and int(h.get("uTime") or 0) > _iso_ms(item.get("opened_at"))]
+            if item.get("pos_id") and not _hh:
+                item["pos_id"] = None; _stale_pos = True  # 旧posId无新历史,清掉匹配新行
+            if _hh and not _hist_counted(counted, _hh[0], _iso_ms(item.get("opened_at"))):
+                _stale_pos = True  # posId复用的新交易,走正常匹配入账
+            if not _stale_pos and _hh and _hist_counted(counted, _hh[0], _iso_ms(item.get("opened_at"))):
                 self.st["pending_realized"].remove(item)
-                _h=[h for h in hist_rows if str(h.get("posId") or "")==str(item.get("pos_id"))]
+                _h=_hh
                 self.log({"action": "pending_already_counted_drop",
                           "plan": item["plan"], "inst": item["inst"],
                           "realized_pnl": float(_h[0].get("realizedPnl") or 0) if _h else None,
@@ -191,7 +213,7 @@ class SafeLedger(Ledger):
             for h in hist_rows:
                 if h.get("instId") != item["inst"]:
                     continue
-                if str(h.get("posId") or "") in counted:
+                if _hist_counted(counted, h, opened_ms):
                     continue
                 if (item.get("pos_id") and int(item.get("attempts") or 0) < 30
                         and str(h.get("posId") or "") != str(item["pos_id"])):
@@ -209,20 +231,20 @@ class SafeLedger(Ledger):
             if cand:
                 h0 = min(cand, key=lambda h: int(h.get("uTime") or 0))
                 if h0.get("posId"):
-                    counted.add(str(h0["posId"]))
+                    counted.add(_counted_key(h0))
                     self.st["counted_pos_ids"] = list(counted)[-500:]
                 pnl = float(h0.get("realizedPnl") or 0)
                 plan = item["plan"]
                 self.st["realized"][plan] = round(self.st["realized"].get(plan, 0) + pnl, 4)
-                fees = self.st.setdefault("fees", {})
-                fees[plan] = round(fees.get(plan, 0) + abs(float(h0.get("fee") or 0)), 4)
+                _fee_added = _book_fee_delta(self.st, plan, item["inst"], h0.get("fee"))
                 fund = self.st.setdefault("funding", {})
                 fund[plan] = round(fund.get(plan, 0) + float(h0.get("fundingFee") or 0), 4)
                 self.log({"action": "pending_realized_booked", "plan": plan,
                           "inst": item["inst"], "realized_pnl": pnl,
                           "fee": round(abs(float(h0.get("fee") or 0)), 4), "fee_source": "real",
                           "funding_fee": round(float(h0.get("fundingFee") or 0), 4),
-                          "posId": h0.get("posId"), "match": "full_close_history"})
+                          "posId": h0.get("posId"), "match": "full_close_history",
+                          "fee_added_to_cum": _fee_added})
                 if pnl < 0:  # M2-2.2 pending亏损入账同样登记冷却,全路径一致
                     _cd = 1800 if plan == "beitianmen" else 600
                     self.st["cooldown_until"][item["inst"]] = max(
@@ -241,7 +263,7 @@ class SafeLedger(Ledger):
                 # 真盈亏已在账上，丢弃防永久积压（不估算、不重复入账）。
                 same = [h for h in hist_rows if h.get("instId") == item["inst"]]
                 if (item["attempts"] >= 100 and same and all(
-                        str(h.get("posId") or "") in counted for h in same)):
+                        _hist_counted(counted, h, opened_ms) for h in same)):
                     self.st["pending_realized"].remove(item)
                     self.log({"action": "pending_duplicate_all_counted_drop",
                               "plan": item.get("plan"), "inst": item["inst"],
@@ -490,6 +512,9 @@ class Engine:
                 _key = "fees_est" if obj.get("fee_source") == "estimated" else "fees"
                 fees = self.st.setdefault(_key, {})
                 fees[obj["plan"]] = round(fees.get(obj["plan"], 0) + abs(float(obj["fee"])), 4)
+                if _key == "fees" and obj.get("inst") and obj.get("action") in ("open", "close"):
+                    _pre = self.st.setdefault("fee_pre_counted", {})
+                    _pre[obj["inst"]] = round(float(_pre.get(obj["inst"], 0)) + abs(float(obj["fee"])), 4)
         except Exception:
             pass
         obj = {"ts": now_iso(), **obj}
@@ -754,19 +779,19 @@ class Engine:
                 continue
             h0 = min(rows, key=lambda h: int(h.get("uTime") or 0))
             pos_id = str(h0.get("posId") or "")
-            if pos_id and pos_id not in counted:
+            if pos_id and not _hist_counted(counted, h0, opened_ms):
                 pnl = float(h0.get("realizedPnl") or 0)
                 plan = meta["plan"]
                 self.st["realized"][plan] = round(self.st["realized"].get(plan, 0) + pnl, 4)
-                fees = self.st.setdefault("fees", {})
-                fees[plan] = round(fees.get(plan, 0) + abs(float(h0.get("fee") or 0)), 4)
+                _fee_added = _book_fee_delta(self.st, plan, inst, h0.get("fee"))
                 fund = self.st.setdefault("funding", {})
                 fund[plan] = round(fund.get(plan, 0) + float(h0.get("fundingFee") or 0), 4)
-                counted.add(pos_id)
+                counted.add(_counted_key(h0))
                 self.st["counted_pos_ids"] = list(counted)[-500:]
                 self.log({"action": "missing_position_history_booked", "inst": inst,
                           "plan": plan, "realized_pnl": pnl, "posId": pos_id,
                           "fee": round(abs(float(h0.get("fee") or 0)), 4), "fee_source": "real",
+                          "fee_added_to_cum": _fee_added,
                           "funding_fee": round(float(h0.get("fundingFee") or 0), 4)})
             else:
                 self.log({"action": "missing_position_history_already_counted_drop_tracking",
@@ -856,9 +881,50 @@ class Engine:
         if not px:
             return False
         tick = float(self.instrument(inst)["tickSz"])
-        tp, sl = rebuild_tp_sl(meta["side"], px, 0.006, 0.0045, tick)
+        tp, sl = rebuild_tp_sl(meta["side"], px, 0.006, min(0.0045, 0.25/max(1,int(meta.get("leverage") or 25))), tick)
         meta["tp"], meta["sl"] = tp, sl
         return self.place_algo_protection(inst, meta)
+
+    def tighten_existing_protection(self, live_by):
+        """M2-2.1 ARB根源:存量仓SL距离压回0.25/杠杆上限内。
+        旧仓保护单是0.7/杠杆时代挂的,更新只改新开仓不回改旧仓,
+        重启盲区内价格穿越硬砍线直达旧SL。首轮优先于开仓执行,
+        每轮廉价检查(达标即no-op)。"""
+        for inst, meta in list(self.st["positions"].items()):
+            if inst not in live_by:
+                continue
+            entry = float(meta.get("price") or meta.get("entry") or 0)
+            sl = float(meta.get("sl") or 0)
+            lev = max(1, int(meta.get("leverage") or 25))
+            cap = 0.25 / lev
+            if not entry or not sl or abs(sl - entry) / entry <= cap * 1.01:
+                continue
+            direction = 1 if meta["side"] == "long" else -1
+            new_sl = entry * (1 - direction * cap)
+            # 先撤旧algo再挂新,防双保护单;撤失败不挂新并记录
+            try:
+                algos = []
+                for ot in ("oco", "conditional"):
+                    algos += self.client.request(
+                        "GET", f"/api/v5/trade/orders-algo-pending?ordType={ot}&instId={inst}",
+                        private=True) or []
+                if algos:
+                    self.client.request("POST", "/api/v5/trade/cancel-algos",
+                        [{"instId": inst, "algoId": a["algoId"]} for a in algos if a.get("algoId")],
+                        private=True)
+            except Exception as e:
+                self.log({"action": "sl_tighten_cancel_failed", "inst": inst,
+                          "error": str(e)[:150]})
+                continue
+            old_sl = sl
+            meta["sl"] = new_sl
+            ok = self.place_algo_protection(inst, meta)
+            self.log({"action": "sl_tightened_existing", "inst": inst,
+                      "plan": meta.get("plan"), "old_sl": old_sl,
+                      "new_sl": round(new_sl, 8), "cap_pct": round(cap, 6),
+                      "leverage": lev, "ok": bool(ok)})
+            if not ok:
+                meta["protection_failed"] = True
 
     def place_algo_protection(self, inst, meta):
         spec = self.instrument(inst); tick = float(spec["tickSz"])
@@ -879,7 +945,7 @@ class Engine:
             try:
                 px = self.mark_px(inst) or float(meta.get("price") or 0)
                 if px:
-                    tp, sl = rebuild_tp_sl(meta["side"], px, 0.012, 0.009, tick)
+                    tp, sl = rebuild_tp_sl(meta["side"], px, 0.012, min(0.009, 0.25/max(1,int(meta.get("leverage") or 25))), tick)
                     meta["tp"], meta["sl"] = tp, sl
                     body["tpTriggerPx"] = fmt(tp, tick)
                     body["slTriggerPx"] = fmt(sl, tick)
@@ -1243,6 +1309,10 @@ class Engine:
                     if stronger:
                         try:
                             self.close_position(inst, meta, "weak_rotate", sz)
+                            if upl < 0:
+                                # M2-2.1:LINK弱轮动亏-8.09后44秒重开,冷却等入账太晚;
+                                # 平仓瞬间即登记输家冷却,pending未resolve另有开仓拦截
+                                self.register_hard_cut(inst, meta)
                             self.ledger.queue(inst, meta, est_pnl=upl)
                             self.drop_tracking(inst); live_by.pop(inst, None)
                         except Exception as e:
@@ -1442,6 +1512,8 @@ class Engine:
                 continue
             if time.time() < self.st["cooldown_until"].get(inst, 0):
                 continue
+            if any(q.get("inst") == inst for q in self.st.get("pending_realized") or []):
+                continue  # M2-2.1:同币pending未对账禁止重开(防44秒重开)
             last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
             if time.time() - last_open < (300 if plan_name=="beitianmen" else 120):
                 continue
@@ -1774,6 +1846,8 @@ class Engine:
                     except Exception as e:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
                 self.reconcile_missing(live_by)
+                # M2-2.1重启盲区:首轮优先风险扫描(收紧存量SL)再管理/开仓
+                self.tighten_existing_protection(live_by)
                 self.manage_positions(live_by)
                 self._enforce_fail_lines(live_by)
                 if self.close_only:

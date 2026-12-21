@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.19"
+ENGINE_VERSION = "M2-2.20"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,19 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.20 BCH平仓canceled零成交(05:54巡检:2.19后四次强平
+# order_state=canceled/accFillSz=0/live56.5未动,retry60s无退避)。
+# 根源判断:net模式reduce-only额度=持仓量,pending algo保护单
+# (attach TP/SL全量+孤儿收养历次叠加的standalone oco全量)占用
+# 全部额度,新reduceOnly平仓单超额被系统canceled零成交;且旧版
+# long_short模式同时发posSide+reduceOnly(OKX reduceOnly仅net
+# 模式适用,long/short靠posSide定关闭侧)。不变量:任一close下单
+# 前恒撤该币全部pending algo(oco/conditional)并核cancel回执
+# sCode,日志带撤单数/占用张数;部分平成交后恒按余量重挂单份
+# 保护,place_algo恒先撤旧防叠加;close/algo参数按posMode二选一
+# (net=reduceOnly无posSide,long_short=posSide无reduceOnly);
+# 强平/abort失败退避60/120/240/480/900封顶,日志带attempt/
+# retry_s与订单side/posSide/reduceOnly/tdMode供判因。
 # M2-2.19隔离强平假成功/孤儿循环复发(05:34巡检:2.18三次
 # quarantine_force_close sz56.5后85/73秒均orphan_adopted,BCH活仓
 # 全量未减,每轮记推算费~0.49;05:36-05:37再两轮同型)。根源类:
@@ -517,6 +530,23 @@ def held_full_pending(st, inst):
     """同币全平pending(held):平仓意图已登记但未入账。""" 
     return next((q for q in st.get("pending_realized") or []
                  if q.get("inst") == inst and not q.get("partial")), None)
+
+def close_retry_backoff_s(attempt):
+    """M2-2.20强平/abort失败退避:60/120/240/480/900封顶。
+    05:47-05:52四次canceled恒60s重试无退避,拒因未除时只刷单。"""
+    return min(60 * (2 ** max(0, int(attempt or 1) - 1)), 900)
+
+def algo_pending_total_sz(rows):
+    """pending algo占用张数合计(reduce-only额度占用量)。"""
+    return round(sum(abs(float((r or {}).get("sz") or 0)) for r in rows or []), 8)
+
+def close_terms(pos_mode, side):
+    """M2-2.20 close/algo参数按持仓模式二选一:OKX reduceOnly仅
+    net模式适用;long_short模式靠posSide定关闭侧,同发reduceOnly
+    属参数口径错误。net恒reduceOnly且不带posSide。"""
+    if pos_mode == "long_short_mode":
+        return {"posSide": side}
+    return {"reduceOnly": "true"}
 
 def quarantine_force_close_due(meta, pending, blacklisted, now=None):
     """隔离/held活仓强制平仓到期判定(M2-2.18)。
@@ -1702,8 +1732,9 @@ class Engine:
                            if reduce_only else
                            cl_ord_id(plan_name, inst, side)}
         if reduce_only:
-            body["reduceOnly"] = "true"
-        if self.client.pos_mode() == "long_short_mode":
+            # M2-2.20 net=reduceOnly/long_short=posSide二选一,不混发
+            body.update(close_terms(self.client.pos_mode(), side))
+        elif self.client.pos_mode() == "long_short_mode":
             body["posSide"] = side
         if attach:
             body["attachAlgoOrds"] = [attach]
@@ -1779,18 +1810,52 @@ class Engine:
             if not ok:
                 meta["protection_failed"] = True
 
+    def cancel_pending_algos(self, inst, reason):
+        """M2-2.20撤该币全部pending algo保护单并核回执。
+        根源:BCH attach TP/SL全量+孤儿收养叠加standalone oco全量
+        占用全部reduce-only额度,平仓单超额canceled零成交(05:54
+        四次accFillSz=0)。close前恒撤;place_algo前恒撤旧防叠加。
+        撤单查询/回执失败只报警不阻断close(硬砍优先,close_unfilled
+        终闸兜底),返回(撤单数,占用张数)。"""
+        try:
+            algos = []
+            for ot in ("oco", "conditional"):
+                algos += self.client.request(
+                    "GET", f"/api/v5/trade/orders-algo-pending?ordType={ot}&instId={inst}",
+                    private=True) or []
+            rows = [a for a in algos if a.get("algoId")]
+            if not rows:
+                return 0, 0.0
+            total_sz = algo_pending_total_sz(rows)
+            resp = self.client.request("POST", "/api/v5/trade/cancel-algos",
+                [{"instId": inst, "algoId": a["algoId"]} for a in rows],
+                private=True) or []
+            bad = [r for r in resp if str((r or {}).get("sCode") or "") != "0"]
+            self.log({"action": "algo_cancelled_before_close", "inst": inst,
+                      "reason": reason, "count": len(rows),
+                      "algo_sz_total": total_sz,
+                      "cancel_failed": len(bad),
+                      "s_codes": [str((r or {}).get("sCode")) for r in bad]})
+            return len(rows) - len(bad), total_sz
+        except Exception as e:
+            self.log({"action": "algo_cancel_before_close_failed",
+                      "inst": inst, "reason": reason,
+                      "error": str(e)[:150]})
+            return 0, 0.0
+
     def place_algo_protection(self, inst, meta):
+        # M2-2.20恒先撤旧保护再挂新:单份保护不变量,防收养/保本/
+        # 收紧多路径叠加全量algo占用reduce-only额度堵死平仓。
+        self.cancel_pending_algos(inst, "replace_protection")
         spec = self.instrument(inst); tick = float(spec["tickSz"])
         body = {"instId": inst, "tdMode": "isolated", "ordType": "oco",
                 "side": "sell" if meta["side"] == "long" else "buy",
                 "sz": fmt_sz(float(meta.get("sz") or 0), spec["lotSz"]),
-                "reduceOnly": "true",
                 "tpTriggerPx": fmt(meta["tp"], tick), "tpOrdPx": "-1",
                 "slTriggerPx": fmt(meta["sl"], tick), "slOrdPx": "-1",
                 "tpTriggerPxType": "mark", "slTriggerPxType": "mark",
                 "algoClOrdId": cl_ord_id(meta["plan"], inst, meta["side"] + "_algo")}
-        if self.client.pos_mode() == "long_short_mode":
-            body["posSide"] = meta["side"]
+        body.update(close_terms(self.client.pos_mode(), meta["side"]))
         try:
             self._place_algo(body)
             return True
@@ -2081,6 +2146,9 @@ class Engine:
                       "plan": meta.get("plan"), "reason": reason,
                       "sz_requested": sz, "sz_live": _live_sz})
             sz = _live_sz
+        # M2-2.20平仓前恒撤全部pending algo:BCH保护单叠加占用
+        # reduce-only额度致平仓单canceled零成交;撤后额度释放。
+        _algos_cancelled, _algo_sz = self.cancel_pending_algos(inst, reason)
         _order_ts = int(time.time() * 1000)
         _body = self.order_body(inst, meta["side"], sz, reduce_only=True,
                                 plan_name=meta["plan"])
@@ -2114,11 +2182,31 @@ class Engine:
                       "live_before": _live_sz, "live_after": _remain,
                       "ord_id": _ord_id, "cl_ord_id": _body.get("clOrdId"),
                       "order_state": _ostate.get("state"),
-                      "acc_fill_sz": _ostate.get("accFillSz")})
+                      "acc_fill_sz": _ostate.get("accFillSz"),
+                      # M2-2.20判因字段:保护占用/posSide口径一并落日志
+                      "algos_cancelled": _algos_cancelled,
+                      "algo_sz_total": _algo_sz,
+                      "order_side": _body.get("side"),
+                      "pos_side": _body.get("posSide"),
+                      "reduce_only": _body.get("reduceOnly"),
+                      "td_mode": _body.get("tdMode")})
             raise OkxError("close_unfilled",
                            f"live {_remain} > expected {_expect} "
                            f"ordId={_ord_id} state={_ostate.get('state')} "
                            f"accFillSz={_ostate.get('accFillSz')}", _resp)
+        if _remain > 0 and meta.get("tp") and meta.get("sl") \
+                and not meta.get("quarantine"):
+            # M2-2.20部分平前已撤保护,余仓恒按余量重挂单份保护,
+            # 不得裸仓运行;meta sz暂切余量供place_algo取sz。
+            _saved_sz = meta.get("sz")
+            meta["sz"] = _remain
+            try:
+                _reok = self.place_algo_protection(inst, meta)
+            finally:
+                meta["sz"] = _saved_sz
+            self.log({"action": "protection_replaced_after_partial_close",
+                      "inst": inst, "plan": meta["plan"], "reason": reason,
+                      "remaining_sz": _remain, "ok": bool(_reok)})
         # 名义按sz比例:落袋平1/4只应付1/4名义的费,旧版按全额margin算
         _meta_sz = float(meta.get("sz") or 0)
         _ratio = (sz / _meta_sz) if _meta_sz else 1.0
@@ -2130,7 +2218,9 @@ class Engine:
             since_ms=_order_ts)
         _row = {"action": "close", "inst": inst, "plan": meta["plan"],
                 "reason": reason, "sz": sz, "fee": _fee, "fee_source": _src,
-                "ord_id": _ord_id, "live_after": _remain}
+                "ord_id": _ord_id, "live_after": _remain,
+                "algos_cancelled": _algos_cancelled,
+                "algo_sz_total": _algo_sz}
         if _rej:
             _row["fee_magnitude_rejected"] = True
         self.log(_row)
@@ -2170,10 +2260,15 @@ class Engine:
                                   "amount_status": "待对账"})
                         self.drop_tracking(inst); live_by.pop(inst, None)
                     else:
-                        meta["quarantine_close_retry_ts"] = time.time() + 60
+                        # M2-2.20退避递增60/120/240/480/900封顶
+                        _att = int(meta.get("quarantine_close_attempts") or 0) + 1
+                        meta["quarantine_close_attempts"] = _att
+                        _retry = close_retry_backoff_s(_att)
+                        meta["quarantine_close_retry_ts"] = time.time() + _retry
                         self.log({"action": "quarantine_force_close_failed",
                                   "inst": inst, "plan": meta["plan"],
-                                  "live_sz": _live_sz_q, "retry_s": 60,
+                                  "live_sz": _live_sz_q, "retry_s": _retry,
+                                  "attempt": _att,
                                   "pending_reason": (_held_pend or {}).get("reason"),
                                   "error": str(e)[:150]})
                     continue
@@ -2217,13 +2312,17 @@ class Engine:
                 try:
                     self.close_position(inst, meta, "margin_deviation_abort", _live_sz)
                 except Exception as e:
-                    # 平不掉保留跟踪+拉黑隔离+60s重试,绝不清跟踪排pending
-                    meta["abort_retry_ts"] = time.time() + 60
+                    # 平不掉保留跟踪+拉黑隔离+退避重试,绝不清跟踪排pending
+                    _att = int(meta.get("abort_close_attempts") or 0) + 1
+                    meta["abort_close_attempts"] = _att
+                    _retry = close_retry_backoff_s(_att)
+                    meta["abort_retry_ts"] = time.time() + _retry
                     meta["quarantine"] = True
                     self._blacklist_coin(inst, "margin_deviation_abort")
                     self.log({"action": "margin_deviation_abort_close_failed",
                               "inst": inst, "plan": meta["plan"],
-                              "live_sz": _live_sz, "retry_s": 60,
+                              "live_sz": _live_sz, "retry_s": _retry,
+                              "attempt": _att,
                               "error": str(e)[:150]})
                     continue
                 self._blacklist_coin(inst, "margin_deviation_abort")

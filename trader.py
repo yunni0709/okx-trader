@@ -1,3 +1,4 @@
+# S3.1 交易次数上限(手续费复盘:南345开仓名义28.9万=本金1900倍,费用吞噬毛利):滚动1小时开仓上限南6次(20点发力期10次)/北10次,达上限本轮停开只管理持仓。仅模拟。
 # S3.0 南失败复盘版(2026-12-21 12:00南139/200未达标):错误=①小基数120%部署50倍单笔大亏吃掉利润 ②胜率约46%均亏>均盈 ③过度交易345开仓/硬砍202次手续费与横跳 ④同向堆仓急跌重创 ⑤喂亏损币ETH/BTC/DOT合计约-56却不集中赢家DOGE/SOL/BCH ⑥落袋太小赢家被截断 ⑦叠仓重复记账bug。
 # S3.0修正:南池只留赢家DOGE/SOL/BCH/XRP/LTC/ADA(砍ETH/BTC/DOT),5仓集中,同向封顶75->65%,信号门槛0.0005->0.0012减过度交易,浮盈10%先落1/4,硬砍1.8/6.5%;20:00-22:00发力期(用户提示大幅震荡)风险预算4->5%、门槛放宽0.0008吃波动。北不变。仅模拟。
 # S2.9 南延续(用户2026-12-21 12:26拍板今晚22:00前继续冲200,南北同截止22:00);修TP/SL拒单51052/51053:按标记价校验方向并放宽最小距离TP0.6%/SL0.45%,拒单自动重算重试。仅模拟。
@@ -24,7 +25,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.0"
+VERSION = "S3.1"
 
 DEFAULTS = {
     "simulated": True,
@@ -92,7 +93,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.1"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -914,6 +915,11 @@ def scan_once():
         # 逐槽开仓：某币失败冷却10分钟并换下一个候选补槽，不堵整轮（S1.1 修南天门只开一仓）
         queue = list(cands)
         slot = 0
+        _now_ts = time.time(); _hist = [t for t in st.setdefault("open_history", {}).get(plan_name, []) if _now_ts - t < 3600]
+        st["open_history"][plan_name] = _hist
+        _cap_n = (10 if datetime.datetime.now().hour >= 20 else 6) if plan_name == "nantianmen" else 10
+        if len(_hist) >= _cap_n:
+            log({"action": "open_rate_cap", "plan": plan_name, "opens_last_hour": len(_hist), "cap": _cap_n}); queue = []
         while slot < len(margins) and queue:
             sig = queue.pop(0); margin = margins[slot] * sig.get("size_factor",1.0)
             # S2.3风险预算: 单笔计划亏损 北<=权益2.5% 南<=3%(模拟冲刺), 保证金=风险/(止损%*杠杆)封顶
@@ -946,7 +952,9 @@ def scan_once():
                                                       "margin_est": plan["margin_est"], "notional": plan["notional"],
                                                       "leverage": plan["leverage"], "tp": plan["tp"], "sl": plan["sl"],
                                                       "opened_at": datetime.datetime.now().isoformat(timespec="seconds")}
+                if not DRY: st["open_history"][plan_name].append(time.time())
                 occupied.add(plan["inst"]); mine.append(plan["inst"]); slot += 1
+                if len(st["open_history"][plan_name]) >= _cap_n: break
             except Exception as e:
                 st["cooldown_until"][sig["inst"]] = time.time() + 60
                 log({"action": "open_failed_cooldown", "plan": plan_name, "inst": sig["inst"],
@@ -968,13 +976,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.1"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.0"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.1"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

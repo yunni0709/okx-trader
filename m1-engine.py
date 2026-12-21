@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.10"
+ENGINE_VERSION = "M2-2.11"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -1054,7 +1054,7 @@ class Engine:
         for p in live:
             inst = p["instId"]
             if inst in self.st["positions"]:
-                _rej[coin]="held"; continue
+                continue  # M2-2.11:已跟踪仓跳过;旧版误抄开仓diag的_rej[coin]致NameError每轮中断整周期
             coin = inst.split("-")[0]
             plan = "nantianmen" if coin in NAN_COINS else "beitianmen"
             side = "long" if float(p.get("pos") or 0) > 0 else "short"
@@ -2211,7 +2211,7 @@ class Engine:
         for coin in plan_coins:
             inst = coin + "-USDT-SWAP"
             if inst in self.st["positions"]:
-                continue
+                _rej[coin]="held"; continue
             if self._is_blacklisted(inst):
                 _rej[coin]="blacklisted"; continue  # M2-2.6固定池/兜底池同样挡拉黑(旧版只挡扫盘)
             if not self._spec_ok(inst, plan_name):
@@ -2496,6 +2496,17 @@ class Engine:
         atomic_write_json(self.snapshot_path, snap)
         return snap
 
+    def _stage(self, name, fn, *args):
+        """M2-2.11异常隔离:单阶段抛错只记stage_error,不中断整周期。
+        不变量:任一阶段失败,后续风险管理(硬砍/失败线/快照)仍须执行;
+        03:43 adopt_orphans NameError曾连带INJ仓管理停摆。reset门控不在此列( fail-closed)。"""
+        try:
+            return fn(*args)
+        except Exception as e:
+            self.errors.append({"stage": name, "error": str(e)[:200]})
+            self.log({"action": "stage_error", "stage": name, "error": str(e)[:200]})
+            return None
+
     def cycle(self):
         started = time.monotonic()
         deadline_ts = time.time() + CYCLE_BUDGET_S
@@ -2511,10 +2522,10 @@ class Engine:
                     return time.monotonic()-started
                 if self.st.pop("m2_just_reset",None):
                     live=self.client.positions()
-                self.adopt_orphans(live)
+                self._stage("adopt_orphans", self.adopt_orphans, live)
                 # 落袋pending先用fills对账入账,再走全平历史扣减,
                 # 顺序保证pocket_booked在全平入账前登记齐全。
-                self.reconcile_pocket_pending()
+                self._stage("reconcile_pocket_pending", self.reconcile_pocket_pending)
                 # 历史查询:pending入账+漏报仓全平证据。M2-2.2缺失首轮
                 # (跟踪仓不在live且mc=0)立即查不等30s节流,后续缺失中15s、
                 # 仅pending时30s;确认类只清跟踪不下单,提速无误平风险。
@@ -2575,15 +2586,15 @@ class Engine:
                             pass
                     except Exception as e:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
-                self.reconcile_missing(live_by)
+                self._stage("reconcile_missing", self.reconcile_missing, live_by)
                 # M2-2.1重启盲区:首轮优先风险扫描(收紧存量SL)再管理/开仓
-                self.tighten_existing_protection(live_by)
-                self.manage_positions(live_by)
-                self._enforce_fail_lines(live_by)
+                self._stage("tighten_existing_protection", self.tighten_existing_protection, live_by)
+                self._stage("manage_positions", self.manage_positions, live_by)
+                self._stage("enforce_fail_lines", self._enforce_fail_lines, live_by)
                 if self.close_only:
-                    self.close_all(live_by)
+                    self._stage("close_all", self.close_all, live_by)
                 elif not self.paused_open:
-                    self.open_new(live_by, deadline_ts)
+                    self._stage("open_new", self.open_new, live_by, deadline_ts)
         except Exception as e:
             self.errors.append({"stage": "cycle", "error": str(e)[:200]})
             self.log({"action": "cycle_error", "error": str(e)[:200]})

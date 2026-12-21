@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.37"
+ENGINE_VERSION = "M1-1.38"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -653,7 +653,7 @@ class Engine:
         self._record_open(plan_name, inst)
         self.log({"action": "open", "plan": plan_name, "inst": inst, "side": side,
                   "margin_est": meta["margin_est"], "leverage": leverage, "tp": tp, "sl": sl,
-                  "fee": self._recent_fee(inst)})
+                  "fee": self._recent_fee(inst, meta["margin_est"], leverage)})
         return True
 
     def _record_open(self, plan_name, inst):
@@ -661,8 +661,8 @@ class Engine:
         self.st["last_open_ts"][plan_name + ":" + inst] = time.time()
         self.st.setdefault("coin_open_ts", {}).setdefault(inst, []).append(time.time())
 
-    def _recent_fee(self, inst):
-        """查最近成交手续费（真实 fills，不估算）；失败返回 None。"""
+    def _recent_fee(self, inst, margin=None, leverage=None):
+        """查最近成交手续费；查不到按欧易 taker 0.05% 推算（保证金×杠杆×0.0005）。"""
         try:
             rows = self.client.request(
                 "GET", f"/api/v5/trade/fills?instType=SWAP&instId={inst}&limit=5",
@@ -670,8 +670,14 @@ class Engine:
             now_ms = time.time() * 1000
             fees = [float(r.get("fee") or 0) for r in rows
                     if now_ms - float(r.get("ts") or 0) < 120000]
-            return round(sum(fees), 6) if fees else None
+            if fees:
+                return round(sum(fees), 6)
+            if margin and leverage:
+                return -round(float(margin) * float(leverage) * 0.0005, 6)
+            return None
         except Exception:
+            if margin and leverage:
+                return -round(float(margin) * float(leverage) * 0.0005, 6)
             return None
 
     def close_position(self, inst, meta, reason, sz=None):

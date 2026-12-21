@@ -35,7 +35,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.13"
+VERSION = "S3.14"
 
 DEFAULTS = {
     "simulated": True,
@@ -456,7 +456,11 @@ def write_snapshot(st, live):
                 try:
                     _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
                     _px = float(_t[0]["last"]); _en = _entry_est(meta)
-                    upl = float(meta["notional"]) * (_px - _en) / _en * (1 if meta["side"] == "long" else -1); _est = True
+                    _dir = 1 if meta["side"] == "long" else -1
+                    upl = float(meta["notional"]) * (_px - _en) / _en * _dir; _est = True
+                    if meta.get("fallback_no_position") and meta.get("sl"):  # S3.14: 51169已证无仓,估算浮亏不越止损价无界漂移(NEAR估-27.66已越SL)
+                        _sl_upl = float(meta["notional"]) * (float(meta["sl"]) - _en) / _en * _dir
+                        upl = max(upl, _sl_upl) if _sl_upl < 0 else upl
                 except Exception:
                     pass
             upl_sum += upl
@@ -725,7 +729,7 @@ def scan_once():
                         else:
                             log({"action":"missing_fallback_error","inst":inst,"error":str(e)[:150]})
                 continue
-            meta = st["positions"][inst]; cand = []
+            meta = st["positions"][inst]; cand = []; hist = []
             try:
                 hist = http("GET", f"/api/v5/account/positions-history?instType=SWAP&instId={inst}&limit=10", private=True)
                 counted = set(st.setdefault("counted_pos_ids", []))
@@ -749,7 +753,11 @@ def scan_once():
             except Exception as e:
                 log({"action": "realized_lookup_error", "inst": inst, "error": str(e)})
             if not locals().get("cand"):  # S3.10: 无平仓历史候选永不删跟踪(NEAR满30轮被删且未入账教训),继续估算+兜底
-                log({"action":"position_missing_keep_tracking","inst":inst,"missing_count":mc.get(inst,0)})
+                _hl = max((hist or []), key=lambda h: int(h.get("uTime") or 0), default={})  # S3.14: 诊断无候选原因(历史为空/posId已计/uTime过滤)
+                log({"action":"position_missing_keep_tracking","inst":inst,"missing_count":mc.get(inst,0),
+                     "hist_len":len(hist or []),"hist_latest_utime":int(_hl.get("uTime") or 0),
+                     "hist_latest_counted":str(_hl.get("posId") or "") in set(st.get("counted_pos_ids") or []),
+                     "fallback_no_position":bool(meta.get("fallback_no_position"))})
                 _m = meta
                 try:
                     _t = http("GET", f"/api/v5/market/ticker?instId={inst}")

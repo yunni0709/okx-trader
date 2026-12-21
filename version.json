@@ -1,6 +1,6 @@
 {
-  "version": "S3.13",
-  "notes": "S3.13 missing-position fallback close rejected 51169 (no position to close, e.g. NEAR SL already triggered): stop retrying fallback every cycle, fast-forward to positions-history confirmation to book realized and drop tracking. Demo only.",
+  "version": "S3.14",
+  "notes": "S3.14 missing-position diagnostics + capped phantom upl: keep_tracking logs positions-history length/latest uTime/counted flag to find why no booking candidate (LINK missing 78, NEAR 51169 no-position yet unbooked); snapshot estimated upl for fallback_no_position positions capped at SL-implied loss instead of drifting unbounded past stop (NEAR est -27.66 past SL). Demo only.",
   "download_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
   "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py"
 }

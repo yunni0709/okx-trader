@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.28"
+ENGINE_VERSION = "M1-1.29"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -525,8 +525,23 @@ class Engine:
             self.client.algo_order(body)
             return True
         except Exception as e:
+            # TP/SL触发价被现价穿越(51277/51278)时按现价放宽距离重试一次，防中止循环
+            try:
+                px = self.mark_px(inst) or float(meta.get("price") or 0)
+                if px:
+                    tp, sl = rebuild_tp_sl(meta["side"], px, 0.012, 0.009, tick)
+                    meta["tp"], meta["sl"] = tp, sl
+                    body["tpTriggerPx"] = fmt(tp, tick)
+                    body["slTriggerPx"] = fmt(sl, tick)
+                    body["algoClOrdId"] = cl_ord_id(meta["plan"], inst,
+                                                    meta["side"] + "_algo2")
+                    self.client.algo_order(body)
+                    self.log({"action": "algo_protection_retry_ok", "inst": inst})
+                    return True
+            except Exception:
+                pass
             self.log({"action": "algo_protection_failed", "inst": inst, "error": str(e)[:150]})
-            meta["protection_failed"] = True   # 替代保护：落袋线收紧（见 manage_positions）
+            meta["protection_failed"] = True
             return False
 
     def open_position(self, plan_name, sig, margin, leverage):

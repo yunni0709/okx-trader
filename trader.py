@@ -1,3 +1,4 @@
+# S3.17 51169证无仓即确认平仓(16:38用户指出仓位对不上:live3 vs tracked10,7仓fallback_no_position=True仍保留跟踪计估算浮盈,实际已TP/SL平掉):51169+missing>=10确认平仓,删跟踪停估算,入pending队列查历史(limit100)补记已实现,20轮查不到按封顶估算入账并标注未对账。仅模拟。
 # S3.16 漏报仓穿止盈兜底+估算封顶(16:24巡检:live3 vs tracked10,7仓漏报估算,公开价6仓已穿TP,估算浮盈越TP计入权益致南192.01/北1489.58虚高,漏报逻辑只兜底硬砍不锁利):估算upl封顶TP价/封底SL价;漏报仓公开价穿TP且tp在盈利侧时reduceOnly兜底平仓锁利并证存续(51169转fallback_no_position停重试)。仅模拟。
 # S3.15 快照估算兜底+漏报查历史降频(16:04巡检:SSL抖动时write_snapshot ticker失败静默记0,LINK/NEAR/DOGE估算全丢北权益高估约12.9;单轮周期被4仓positions-history+SSL重试拖到4分31秒):估算成功存last_upl_est,失败沿用上次估算并标estimated;missing>=10查平仓历史改每3轮一次(入账最多延迟2轮),其余轮直接估算兜底。仅模拟。
 # S3.12 漏报仓无入场价回填(15:04巡检:LINK 14:34开仓meta无price/entry/sz,S3.11估算与兜底平仓因_en=0静默跳过,missing34轮浮盈约+25未计入北权益且程序无法落袋/硬砍):缺失>=3轮先查fills-history按opened_at回填均价/张数,查不到用tp/sl中点估入场价并由notional推导张数(reduceOnly),快照估算同步放宽。仅模拟。
@@ -38,7 +39,7 @@ RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
 class _SkipHist(Exception): pass  # S3.15 内部跳过标记
-VERSION = "S3.16"
+VERSION = "S3.17"
 
 DEFAULTS = {
     "simulated": True,
@@ -673,17 +674,17 @@ def effective_min_score(plan_name, scores, base_min):
         return base_min, False
     return max(base_min * 5, 0.0015), True
 
-def queue_pending_realized(st, inst, meta):
+def queue_pending_realized(st, inst, meta, est_pnl=None):
     # S3.10: 硬砍/轮动平仓删跟踪前先入队,后续轮次查平仓历史补记已实现(此前删跟踪后永不入账,南已实现冻结)
     st.setdefault("pending_realized", []).append(
         {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
-         "queued_at": datetime.datetime.now().isoformat(timespec="seconds")})
+         "queued_at": datetime.datetime.now().isoformat(timespec="seconds"), "est_pnl": est_pnl, "attempts": 0})
 
 def process_pending_realized(st):
     pend = st.setdefault("pending_realized", [])
     for item in list(pend):
         try:
-            hist = http("GET", f"/api/v5/account/positions-history?instType=SWAP&instId={item['inst']}&limit=10", private=True)
+            hist = http("GET", f"/api/v5/account/positions-history?instType=SWAP&instId={item['inst']}&limit=100", private=True)
             counted = set(st.setdefault("counted_pos_ids", []))
             try: opened_ms = int(datetime.datetime.fromisoformat(item.get("opened_at") or "").timestamp() * 1000)
             except Exception: opened_ms = 0
@@ -695,6 +696,13 @@ def process_pending_realized(st):
                 st["realized"][item["plan"]] = round(st["realized"].get(item["plan"], 0.0) + pnl, 4)
                 log({"action": "pending_realized_booked", "plan": item["plan"], "inst": item["inst"], "realized_pnl": pnl})
                 pend.remove(item)
+            else:
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+                if item["attempts"] >= 20 and item.get("est_pnl") is not None:
+                    pnl = float(item["est_pnl"])
+                    st["realized"][item["plan"]] = round(st["realized"].get(item["plan"], 0.0) + pnl, 4)
+                    log({"action": "pending_realized_booked_estimate_unreconciled", "plan": item["plan"], "inst": item["inst"], "realized_pnl_est": pnl})
+                    pend.remove(item)
         except Exception as e:
             log({"action": "pending_realized_error", "inst": item.get("inst"), "error": str(e)[:150]})
 
@@ -809,6 +817,21 @@ def scan_once():
                         log({"action":"missing_fallback_no_position","inst":inst,"error":str(e)[:150]})
                     else:
                         log({"action":"missing_fallback_error","inst":inst,"error":str(e)[:150]})
+                if meta.get("fallback_no_position"):
+                    # S3.17: 51169已证无仓,确认平仓删跟踪,估算入pending待历史核对
+                    _est = None
+                    try:
+                        _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
+                        _px = float(_t[0]["last"]); _en = _entry_est(meta); _not = float(meta.get("notional") or 0)
+                        if _en and _not:
+                            _dir = 1 if meta["side"] == "long" else -1
+                            _est = round(_cap_est_upl(meta, _not * (_px - _en) / _en * _dir, _en, _dir), 4)
+                    except Exception:
+                        pass
+                    queue_pending_realized(st, inst, meta, est_pnl=_est)
+                    log({"action": "missing_confirmed_closed_no_position", "inst": inst, "plan": meta["plan"], "est_pnl": _est, "missing_count": mc.get(inst, 0)})
+                    st["cooldown_until"][inst] = time.time() + 600
+                    mc.pop(inst, None); del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); st.get("add_done",{}).pop(inst,None); st.get("pocket_done",{}).pop(inst,None)
                 continue
             st["cooldown_until"][inst] = time.time() + 600  # S3.2缺失确认后冷却10分钟防叠仓重开
             mc.pop(inst, None); del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); st.get("add_done",{}).pop(inst,None); st.get("pocket_done",{}).pop(inst,None)

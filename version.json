@@ -1,6 +1,6 @@
 {
-  "version": "S3.16",
-  "notes": "S3.16 missing-position TP-cross fallback + estimate cap: 16:24 live3 vs tracked10, 7 missing estimated, public price crossed TP on 6 (LINK/AVAX/BCH/XRP/DOGE/SOL), estimated upl beyond TP inflated equity (nan192.01/bei1489.58); cap estimated upl at TP/SL and reduceOnly-close missing positions crossing TP to lock profit/prove existence (51169 -> fallback_no_position). Demo only. API timeout 15->8s (snapshot stalled >3min at 16:25).",
+  "version": "S3.17",
+  "notes": "S3.17 fallback_no_position (51169) + missing>=10 confirms closed: drop tracking, stop estimated upl, queue pending realized with limit100 history lookup, estimate-book after 20 attempts unreconciled. Fixes live3 vs tracked10 phantom positions. Demo only.",
   "download_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
   "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py"
 }

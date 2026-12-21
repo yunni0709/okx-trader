@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.9"
+ENGINE_VERSION = "M2-2.10"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -367,6 +367,46 @@ def refill_allowed(plan_name, hist_len, cap, positions_count, refill_hist, score
     return len(recent) < 4
 
 
+# M2-2.10手续费自适应降频(用户01:15授权占比过高云泥看着调整):
+# 2.9放宽南16/北24后防费占比失控。阈值依据:往返手续费约0.1%名义,
+# 南名义帽1400/权益~130单笔往返约1.4U=权益1%+,1小时费/权益>2%意味
+# 每小时先亏2%给交易所,须降频;北权益~880名义帽3000单笔往返约3U=
+# 0.34%,>1.5%/时已是高频磨损。费/毛利>30%说明信号edge被费用吃掉三成。
+FEE_THROTTLE_CAPS={"nantianmen":[16,12,8],"beitianmen":[24,16,10]}
+FEE_THROTTLE_SCORE_MULT=[1.0,1.5,2.25]
+FEE_THROTTLE_EQ={"nantianmen":(0.02,0.035),"beitianmen":(0.015,0.025)}
+FEE_THROTTLE_GROSS=(0.30,0.50)  # 费/已实现毛利(正收益合计)
+FEE_THROTTLE_DWELL_S=1800       # 放宽驻留:收紧立即,放宽须满30分钟
+FEE_THROTTLE_RELAX=0.6          # 迟滞:占比回落到阈值60%以下才放宽一档
+
+def fee_throttle_target(plan_name, fee_1h, equity, gross_1h):
+    """目标档位0正常/1收紧/2强收紧(纯函数)。毛利口径须有样本:
+    fee>=0.5且gross>=1才启用,防小样本噪声误触发。"""
+    eq=max(float(equity or 0),1.0); fee=max(float(fee_1h or 0),0.0)
+    ratio=fee/eq; gross_ratio=(fee/gross_1h if gross_1h and gross_1h>=1 and fee>=0.5 else 0.0)
+    t1,t2=FEE_THROTTLE_EQ[plan_name]
+    if ratio>t2 or gross_ratio>FEE_THROTTLE_GROSS[1]: tier=2
+    elif ratio>t1 or gross_ratio>FEE_THROTTLE_GROSS[0]: tier=1
+    else: tier=0
+    return tier, ratio, gross_ratio
+
+def fee_throttle_next(plan_name, cur_tier, changed_ts, fee_1h, equity, gross_1h, now):
+    """迟滞+驻留:收紧可跳档立即执行;放宽一次一档,且占比须低于
+    当前档阈值*0.6、距上次调整>=30分钟,防阈值附近震荡反复调档。"""
+    target,ratio,gross_ratio=fee_throttle_target(plan_name,fee_1h,equity,gross_1h)
+    cur=int(cur_tier or 0)
+    if target>=cur:
+        return target,ratio,gross_ratio
+    t1,t2=FEE_THROTTLE_EQ[plan_name]
+    line=(t2 if cur>=2 else t1)*FEE_THROTTLE_RELAX
+    gline=(FEE_THROTTLE_GROSS[1] if cur>=2 else FEE_THROTTLE_GROSS[0])*FEE_THROTTLE_RELAX
+    if ratio>line or gross_ratio>gline:
+        return cur,ratio,gross_ratio
+    if now-float(changed_ts or 0) < FEE_THROTTLE_DWELL_S:
+        return cur,ratio,gross_ratio
+    return cur-1,ratio,gross_ratio
+
+
 def migrate_loser_cooldowns(st, now=None):
     """M2-2.4输家冷却迁移(纯函数可测):2.2前重启钳制把cooldown_until清到
     30秒并落盘,2.3迁移只认hard_cut_history.until(南仅last+120s)补不回
@@ -435,6 +475,17 @@ class Engine:
             # M2-2.3费用幂等:入账行费用已由入账代码计入(missing/pending booked),
             # pocket行与close行同一笔费用只计close行;estimated单列不入真实累计。
             _booked = obj.get("action") in ("pending_realized_booked","missing_position_history_booked")
+            # M2-2.10滚动1h费/毛利事件:fee只记一次(booked行记,pocket等
+            # fee_counted_elsewhere重复行不记);毛利只记booked正收益,
+            # already_counted drop不重复计。真实+推算费都计入磨损。
+            if obj.get("fee") and obj.get("plan") and not obj.get("fee_counted_elsewhere"):
+                _ev=self.st.setdefault("fee_events",{}).setdefault(obj["plan"],[])
+                _ev.append([time.time(),abs(float(obj["fee"]))])
+                del _ev[:-200]
+            if _booked and obj.get("plan") and float(obj.get("realized_pnl") or 0)>0:
+                _gv=self.st.setdefault("gross_events",{}).setdefault(obj["plan"],[])
+                _gv.append([time.time(),float(obj["realized_pnl"])])
+                del _gv[:-200]
             if obj.get("fee") and obj.get("plan") and not _booked and not obj.get("fee_counted_elsewhere"):
                 _key = "fees_est" if obj.get("fee_source") == "estimated" else "fees"
                 fees = self.st.setdefault(_key, {})
@@ -1379,6 +1430,9 @@ class Engine:
                           "factor": round(rec["factor"], 3),
                           "opens_last_hour": opens_h, "slots": slots})
         min_score = min_score * float(rec.get("factor", 1.0))
+        # M2-2.10手续费占比自适应:有效上限+信号门槛随档位收紧
+        _eff_cap,_fee_mult,_fee_info=self.fee_throttle(plan_name,eq_est)
+        min_score*= _fee_mult
         cands = []
         # 候选必须用上面算出的动态 plan_coins（北扫盘top8/南固定池+机会币），
         # 遍历固定池等于动态扫盘从未生效。
@@ -1488,14 +1542,14 @@ class Engine:
             if time.time() > deadline_ts:
                 return
             _refill = False
-            if len(hist) >= plan["open_cap_hour"]:
+            if len(hist) >= _eff_cap:
                 # M2-2.4:硬顶防过度交易不变,但集体平仓后持仓<3闲置时给
                 # 每小时最多2次补仓额度(中等信号+降杠杆+减半保证金,见
                 # refill_allowed);额度外仍硬顶,旧slots绕过36次/时不复发。
                 _pos_n = sum(1 for m in self.st["positions"].values()
                              if m["plan"] == plan_name)
                 _refill = refill_allowed(
-                    plan_name, len(hist), plan["open_cap_hour"], _pos_n,
+                    plan_name, len(hist), _eff_cap, _pos_n,
                     self.st.get("refill_history", {}).get(plan_name, []),
                     sig.get("score"))
                 if not _refill:
@@ -1506,7 +1560,7 @@ class Engine:
                         _sk[_key] = time.time()
                         self.log({"action": "open_rate_cap_hard_skip", "plan": plan_name,
                                   "inst": sig["inst"], "opens_last_hour": len(hist),
-                                  "cap": plan["open_cap_hour"], "positions": _pos_n,
+                                  "cap": _eff_cap, "positions": _pos_n,
                                   "suppressed_since_last": int(self.st.setdefault(
                                       "skip_suppressed", {}).pop(_key, 0))})
                     else:
@@ -1561,6 +1615,31 @@ class Engine:
                 self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
                           "error": str(e)[:150]})
 
+
+    def fee_throttle(self, plan_name, equity, now=None):
+        """M2-2.10自适应降频评估:返回(cap,score_mult,info)。调档记日志审计。"""
+        now=now or time.time()
+        fee_1h=sum(a for t,a in self.st.get("fee_events",{}).get(plan_name,[]) if now-t<3600)
+        gross_1h=sum(a for t,a in self.st.get("gross_events",{}).get(plan_name,[]) if now-t<3600)
+        rec=self.st.setdefault("fee_throttle",{}).setdefault(
+            plan_name,{"tier":0,"changed_ts":0})
+        tier,ratio,gross_ratio=fee_throttle_next(
+            plan_name,rec.get("tier",0),rec.get("changed_ts",0),fee_1h,equity,gross_1h,now)
+        if tier!=int(rec.get("tier",0)):
+            self.log({"action":"fee_throttle_adjust","plan":plan_name,
+                      "from_tier":int(rec.get("tier",0)),"to_tier":tier,
+                      "open_cap":FEE_THROTTLE_CAPS[plan_name][tier],
+                      "score_mult":FEE_THROTTLE_SCORE_MULT[tier],
+                      "fee_1h":round(fee_1h,4),"fee_ratio":round(ratio,4),
+                      "fee_gross_ratio":round(gross_ratio,4)})
+            rec["tier"]=tier; rec["changed_ts"]=now
+        info={"fee_1h":round(fee_1h,4),"fee_ratio":round(ratio,4),
+              "fee_gross_ratio":round(gross_ratio,4),"tier":tier,
+              "open_cap":FEE_THROTTLE_CAPS[plan_name][tier],
+              "score_mult":FEE_THROTTLE_SCORE_MULT[tier]}
+        rec.update(info)
+        return info["open_cap"],info["score_mult"],info
+
     # ---- 快照 / 主循环 ----
     def snapshot(self, live):
         live_by = {p["instId"]: p for p in live}
@@ -1601,6 +1680,10 @@ class Engine:
                 "fees_real_cum": (self.st.get("fees") or {}).get(plan_name, 0),
                 "fees_estimated_cum": (self.st.get("fees_est") or {}).get(plan_name, 0),
                 "opens_last_hour": len([t for t in self.st.get("open_history",{}).get(plan_name,[]) if time.time()-t<3600]),
+                **{("fee_"+k if not k.startswith("fee_") else k):v for k,v in
+                   self.fee_throttle(plan_name,eq_live)[2].items()},
+                "open_cap_effective": self.fee_throttle(plan_name,eq_live)[0],
+                "fee_throttle_tier": self.fee_throttle(plan_name,eq_live)[2]["tier"],
                 "funding_cum": (self.st.get("funding") or {}).get(plan_name, 0),
                 "position_count": len(rows), "positions": rows}
         snap = {"round": "M2", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),

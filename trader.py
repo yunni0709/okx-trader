@@ -1,3 +1,4 @@
+# S2.8 紧急修复持仓接口漏报叠仓+重复记账(2026-12-21 10:50北虚增875假达标停开/南BCH叠仓):平仓须连续3轮缺失才确认,已实现按posId去重且uTime>开仓时间,开仓前复查该币实际持仓;一次性校正已实现回10:44可核实口径(南-10.47/北267.52),10:44后至升级前重复记账窗口剔除待对账。仅模拟。
 # S2.7 南强仓加仓(用户2026-12-21授权):南盈利>保证金10%且5m强趋势每仓加50%(加完单仓≤60),亏损绝不补;北延长至今晚22:00冲2000不停开,南12:00后只平仓/风控。仅模拟。
 # S2.6 南部署修复(S2.5冷却致南只剩2仓):南硬砍同向冷却15->5分钟(旧state记录按last_ts+5分钟自动缩短,信号反转仍可提前),南池冷却币>=3时信号门槛0.0005->0.0002(>=5时->0.0001)放宽补仓;北冷却保持15分钟/震荡提门槛不变。仅模拟。
 # S2.5 防反复横跳(北FIL/PEPE/INJ硬砍重开教训):同币硬砍后同方向冷却15分钟,信号反转可提前;连续2次硬砍该币降仓50%;北震荡市(无强信号)门槛0.0003->0.0015。南发力保留,北稳。仅模拟。
@@ -20,7 +21,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S2.7"
+VERSION = "S2.8"
 
 DEFAULTS = {
     "simulated": True,
@@ -88,7 +89,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.7"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.8"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -390,7 +391,7 @@ def write_snapshot(st, live):
         plans[name] = {"initial": pc["initial"], "fail_line": pc["fail_line"], "target": pc["target"],
                        "equity_est": equity, "realized_cum": realized, "upl": round(upl_sum, 4),
                        "positions": poss, "position_count": len(poss)}
-    snap = {"season": "S1", "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    snap = {"season": "S1", "version": VERSION, "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "simulated": True, "dry_run": DRY, "plans": plans,
             "recent_actions": RECENT_ACTIONS[-20:]}
     try:
@@ -582,13 +583,31 @@ def scan_once():
         st["realized"]["nantianmen"] = -28.04  # S1.9修正: 南基准121.96=150-28.04, 对调误记归还北
         st["s19_attribution_fixed"] = True
         log({"action": "s19_attribution_correction", "nantianmen_realized_cum": -28.04, "nantianmen_equity_base": 121.96, "beitianmen_unchanged": st["realized"].get("beitianmen")})
+    if not st.get("s28_accounting_fixed") and not DRY:
+        st["realized"]["nantianmen"] = -10.47; st["realized"]["beitianmen"] = 267.52
+        st["s28_accounting_fixed"] = True; st["counted_pos_ids"] = []; st["missing_count"] = {}
+        log({"action": "s28_accounting_correction", "nantianmen_realized_cum": -10.47, "beitianmen_realized_cum": 267.52, "note": "reset to 10:44 verified, duplicate-count window excluded"})
     for inst in list(st["positions"]):
+        if inst in live_by_inst:
+            st.setdefault("missing_count", {}).pop(inst, None)
         if inst not in live_by_inst and not DRY:
+            # S2.8: 持仓接口间歇漏报,连续3轮缺失才确认平仓,期间保留跟踪防重开叠仓
+            mc = st.setdefault("missing_count", {}); mc[inst] = int(mc.get(inst, 0)) + 1
+            if mc[inst] < 3:
+                log({"action": "position_missing_unconfirmed", "inst": inst, "missing_count": mc[inst]})
+                continue
+            mc.pop(inst, None)
             meta = st["positions"][inst]
             try:
-                hist = http("GET", f"/api/v5/account/positions-history?instType=SWAP&instId={inst}&limit=5", private=True)
-                if hist:
-                    pnl = float(hist[0].get("realizedPnl") or 0)
+                hist = http("GET", f"/api/v5/account/positions-history?instType=SWAP&instId={inst}&limit=10", private=True)
+                counted = set(st.setdefault("counted_pos_ids", []))
+                try: opened_ms = int(datetime.datetime.fromisoformat(meta.get("opened_at") or "").timestamp() * 1000)
+                except Exception: opened_ms = 0
+                cand = [h for h in (hist or []) if str(h.get("posId") or "") not in counted and int(h.get("uTime") or 0) > opened_ms]
+                if cand:
+                    h0 = max(cand, key=lambda h: int(h.get("uTime") or 0))
+                    if h0.get("posId"): st["counted_pos_ids"] = (st["counted_pos_ids"] + [str(h0["posId"])])[-500:]
+                    pnl = float(h0.get("realizedPnl") or 0)
                     st["realized"][meta["plan"]] = round(st["realized"].get(meta["plan"], 0.0) + pnl, 4)
                     log({"action": "position_closed", "plan": meta["plan"], "inst": inst, "realized_pnl": pnl})
                     # S2.5: 盈利平仓清连砍计数;止损式大亏平仓同样进冷却,防立刻同向重开
@@ -944,13 +963,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.7"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.8"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.7"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.8"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

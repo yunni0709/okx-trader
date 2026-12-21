@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.8"
+ENGINE_VERSION = "M2-2.9"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -677,9 +677,35 @@ def fee_idle_terms(tier, slots):
     改:空槽>=3时北候选池14->24、score>=0.006强信号免二次确认、
     保证金x0.5小仓部署(单笔往返费减半,资金滚动不停)。返回
     (scan_n,waive_seen_score_or_None,margin_factor)。"""
-    if int(tier or 0) >= 2 and slots >= 3:
+    if slots >= 3:
+        # M2-2.9:全空/多槽闲置不分tier:扩池+强信号免二次确认+小仓x0.5
         return 24, 0.006, 0.5
     return 14, None, 1.0
+
+def idle_strong_ok(score, slots, min_score):
+    # M2-2.9闲置强信号小仓:空槽>=3时|score|>=0.006不被fee_mult
+    # 抬高的min_score挡住(03:14南北全空fee_tier2 min_score被x2.25);
+    # 弱信号地板0.0025/strategy_gate不变,保证金x0.5见fee_idle_terms。
+    return slots >= 3 and abs(float(score or 0)) >= 0.006
+
+def restore_recent_actions(log_path, limit=200):
+    # M2-2.9动作日志持久化:recent原仅内存30条,升版重启即丢
+    # (AAVE平仓/入账行03:07-03:09重启窗口丢失,账本增量-5.7381
+    # 无明细承接)。jsonl本就落盘,启动时尾读恢复,不重放log()
+    # 防费用/毛利事件重复计数。坏行跳过,文件不存在返回[]。
+    try:
+        lines = open(log_path, encoding="utf-8").readlines()
+    except OSError:
+        return []
+    out = []
+    for ln in lines[-limit:]:
+        try:
+            r = json.loads(ln)
+        except Exception:
+            continue
+        if isinstance(r, dict) and r.get("action"):
+            out.append(r)
+    return out
 
 
 def migrate_loser_cooldowns(st, now=None):
@@ -764,7 +790,8 @@ class Engine:
         migrate_loser_cooldowns(self.st)
         migrate_deviation_blacklist(self.st)  # M2-2.6误杀币移出永久拉黑
         migrate_51121_blacklist(self.st)  # M2-2.7 fmt bug误杀移出永久拉黑
-        self.recent, self.errors = [], []
+        self.recent = restore_recent_actions(self.log_path)
+        self.errors = []
         self.ledger = SafeLedger(self.st, self.log)
         self.market = MarketCache(client)
         self._sig_cache, self._inst_cache = {}, {}
@@ -850,11 +877,12 @@ class Engine:
         except Exception:
             pass
         obj = {"ts": now_iso(), **obj}
-        self.recent.append(obj); del self.recent[:-30]
+        self.recent.append(obj); del self.recent[:-200]
         self.bus.emit("log", obj)
         try:
             with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                f.flush(); os.fsync(f.fileno())  # 重启/断电不丢动作行
         except OSError:
             pass
 
@@ -1010,7 +1038,7 @@ class Engine:
         for p in live:
             inst = p["instId"]
             if inst in self.st["positions"]:
-                continue
+                _rej[coin]="held"; continue
             coin = inst.split("-")[0]
             plan = "nantianmen" if coin in NAN_COINS else "beitianmen"
             side = "long" if float(p.get("pos") or 0) > 0 else "short"
@@ -2161,6 +2189,7 @@ class Engine:
         min_score*= _fee_mult
         min_score=max(min_score,0.0025)  # M2-2.4弱信号地板:空槽/adapt放松不得低于中等线
         cands = []
+        _rej = {}  # M2-2.9逐币过滤原因diag
         # 候选必须用上面算出的动态 plan_coins（北扫盘top8/南固定池+机会币），
         # 遍历固定池等于动态扫盘从未生效。
         for coin in plan_coins:
@@ -2168,33 +2197,33 @@ class Engine:
             if inst in self.st["positions"]:
                 continue
             if self._is_blacklisted(inst):
-                continue  # M2-2.6固定池/兜底池同样挡拉黑(旧版只挡扫盘)
+                _rej[coin]="blacklisted"; continue  # M2-2.6固定池/兜底池同样挡拉黑(旧版只挡扫盘)
             if not self._spec_ok(inst, plan_name):
-                continue  # M2-2.7合约校验前置,不占信号/尝试计数
+                _rej[coin]="spec_bad"; continue  # M2-2.7合约校验前置,不占信号/尝试计数
             if time.time() < self.st["cooldown_until"].get(inst, 0):
-                continue
+                _rej[coin]="cooldown"; continue
             if any(q.get("inst") == inst for q in self.st.get("pending_realized") or []):
-                continue  # M2-2.1:同币pending未对账禁止重开(防44秒重开)
+                _rej[coin]="pending_unreconciled"; continue  # M2-2.1:同币pending未对账禁止重开(防44秒重开)
             last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
             if time.time() - last_open < (300 if plan_name=="beitianmen" else 120):
-                continue
+                _rej[coin]="reopen_interval"; continue
             coin_opens = [t for t in self.st.get("coin_open_ts", {}).get(inst, [])
                           if time.time() - t < 4 * 3600]
             if len(coin_opens) >= 3:
-                continue
+                _rej[coin]="coin_4h_cap3"; continue
             rec = self.st["hard_cut_history"].get(inst, {})
             try:
                 sig = self.signal(inst)
             except Exception as e:
                 self.errors.append({"inst": inst, "error": str(e)[:120]}); return
-            if abs(sig["score"]) < min_score:
-                continue
+            if abs(sig["score"]) < min_score and not idle_strong_ok(sig["score"], slots, min_score):
+                _rej[coin]=f"score_{sig['score']:.5f}<min_{min_score:.5f}"; continue
             if plan_name == "nantianmen" and coin in MAJOR_COINS:
                 _held_major = sum(1 for _i, _m in self.st["positions"].items()
                                   if _m["plan"] == "nantianmen"
                                   and _i.split("-")[0] in MAJOR_COINS)
                 if not major_south_ok(sig, _held_major):
-                    continue  # 大币弱信号/逆周期/波动不够:不开,防拖累
+                    _rej[coin]="major_gate"; continue  # 大币弱信号/逆周期/波动不够:不开,防拖累
             if abs(sig["score"]) < 0.01 and not (
                     _waive_seen and abs(sig["score"]) >= _waive_seen):
                 seen = self.st.setdefault("signal_seen", {})
@@ -2202,27 +2231,27 @@ class Engine:
                 if not (prev.get("side") == sig["side"]
                         and time.time() - float(prev.get("ts", 0)) < 180):
                     seen[inst] = {"side": sig["side"], "ts": time.time()}
-                    continue
+                    _rej[coin]="signal_seen_first"; continue
                 seen[inst] = {"side": sig["side"], "ts": time.time()}
             if plan_name == "beitianmen" and (sig["vol_quote_20h"] < 5_000_000
                                               or sig["atr_pct"] > 0.02):
-                continue    # 北小币流动性过滤
+                _rej[coin]="liquidity_or_atr"; continue    # 北小币流动性过滤
             if (time.time() < float(rec.get("until", 0))
                     and rec.get("side") == sig["side"]):
-                continue    # 硬砍同向冷却（反向可开）
+                _rej[coin]="hard_cut_same_side_cooldown"; continue    # 硬砍同向冷却（反向可开）
             sig = dict(sig); sig["size_factor"] = 1.0
             if int(rec.get("streak", 0)) >= 2 and \
                     time.time() - float(rec.get("last_ts", 0)) <= 4 * 3600:
                 sig["size_factor"] *= 0.5     # 连砍减半
             _ok,_mf,_why=strategy_gate(sig)
             if not _ok:
-                continue  # M2-2.4弱信号/逆1H不开(数据见strategy_gate)
+                _rej[coin]=f"strategy_gate:{_why}"; continue  # M2-2.4弱信号/逆1H不开(数据见strategy_gate)
             sig["size_factor"] *= _mf
             sig["gate_why"]=_why
             f = sig.get("funding", 0)
             crowded = f if sig["side"] == "long" else -f
             if crowded > 0.001:
-                continue
+                _rej[coin]="funding_crowded"; continue
             if crowded > 0.0005:
                 sig["size_factor"] *= 0.5     # 资金费拥挤
             cands.append(sig)
@@ -2255,7 +2284,8 @@ class Engine:
                           "budget_total": round(budget_total, 1),
                           "min_score": round(min_score, 6),
                           "fee_tier": _fee_info["tier"], "scan_n": _idle_scan_n,
-                          "scan_top": [r["coin"] for r in scan[:4]]})
+                          "scan_top": [r["coin"] for r in scan[:8]],
+                          "reject_reasons": _rej})
             return
         weights = WEIGHTS[:len(chosen)]
         by_side = {}

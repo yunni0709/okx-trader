@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.4"
+ENGINE_VERSION = "M1-1.5"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -14,6 +14,16 @@ from .ledger import Ledger
 from . import updater as _updater_module
 from .updater import Updater
 _updater_module.VERSION = ENGINE_VERSION  # 防更新后仍与旧包版本比对、每分钟重复重启
+
+# M1-1.5 南仓扩池+冷却缩短（用户授权云泥判断）：南池6→10个主流币，
+# 新增 TRX/DOT/ATOM/UNI（与北池不重叠；BTC/ETH 历史拖累且波动低不加）。
+# 同币重开/漏报清跟踪冷却 120s→30s，防叠仓靠开仓前查实际持仓 fail-closed；
+# 南硬砍同向冷却 300s→120s 防横跳但不卡死槽位。
+PLANS["nantianmen"]["coins"] = ["DOGE", "SOL", "BCH", "XRP", "LTC", "ADA",
+                                "TRX", "DOT", "ATOM", "UNI"]
+NAN_COINS.update(PLANS["nantianmen"]["coins"])
+PLANS["nantianmen"]["hard_cut_cooldown_s"] = 120
+SAME_COIN_COOLDOWN_S = 30
 
 def _iso_ms(value):
     try:
@@ -122,7 +132,7 @@ class Engine:
         self.log_path = log_path or os.path.join(HERE, "trades_app.jsonl")
         self.st = self.store.load()
         # 存量旧冷却钳到最多2分钟：防叠仓靠开仓前查实际持仓，不靠长时间冷却卡死币池
-        _cap = time.time() + 120
+        _cap = time.time() + 30
         for _inst, _until in list((self.st.get("cooldown_until") or {}).items()):
             try:
                 if float(_until) > _cap:
@@ -296,7 +306,7 @@ class Engine:
             else:
                 self.log({"action": "missing_position_history_already_counted_drop_tracking",
                           "inst": inst, "plan": meta["plan"], "posId": pos_id})
-            self.st["cooldown_until"][inst] = time.time() + 120
+            self.st["cooldown_until"][inst] = time.time() + 30
             self.drop_tracking(inst)
 
     def confirm_closed(self, inst, meta, reason, est_pnl=None):
@@ -305,7 +315,7 @@ class Engine:
                           close_sz=float(meta.get("sz") or 0) or None)
         self.log({"action": "position_confirmed_closed", "inst": inst,
                   "plan": meta["plan"], "reason": reason})
-        self.st["cooldown_until"][inst] = time.time() + 120
+        self.st["cooldown_until"][inst] = time.time() + 30
         self.drop_tracking(inst)
 
     def drop_tracking(self, inst):
@@ -499,7 +509,7 @@ class Engine:
                            for q in self.st.get("pending_realized") or []):
                     self.ledger.queue(inst, meta, est_pnl=upl, reason="dust_cleanup",
                                       close_sz=abs(float(p["pos"])))
-                self.st["cooldown_until"][inst] = time.time() + 120
+                self.st["cooldown_until"][inst] = time.time() + 30
                 self.log({"action": "dust_position_closed", "inst": inst,
                           "plan": meta["plan"], "margin": margin, "upl": upl})
                 self.drop_tracking(inst)

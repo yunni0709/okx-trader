@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.5"
+ENGINE_VERSION = "M2-2.6"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -290,20 +290,40 @@ def crash_de_risk_candidates(rows):
     return ([deep[0][1]] if deep else []), diag
 
 
+def refill_terms(plan_name, positions_count):
+    """M2-2.6补仓分档(纯函数可测):2.4额度只到持仓<3,补到3仓后
+    南10/8北11/10仍触顶、候选全被hard_skip,资金闲置。扩到<5但随
+    仓数收紧:持仓0-2中等信号|score|>=0.0025/杠杆封顶南20北10/保证金
+    x0.5;持仓3须强信号>=0.006/同封顶/x0.4;持仓4须极强>=0.01/封顶
+    南10北5/x0.25。返回(min_score,lev_cap,margin_factor)或None(满仓)。
+    选择依据:越接近满仓边际收益越低、集中风险越高,只让强信号小仓进。"""
+    if positions_count >= 5:
+        return None
+    south = plan_name == "nantianmen"
+    if positions_count < 3:
+        return (0.0025, 20 if south else 10, 0.5)
+    if positions_count == 3:
+        return (0.006, 20 if south else 10, 0.4)
+    return (0.01, 10 if south else 5, 0.25)
+
+
 def refill_allowed(plan_name, hist_len, cap, positions_count, refill_hist, score, now=None):
-    """M2-2.4空槽补仓额度(纯函数可测):令牌桶硬顶防过度交易,但集体平仓后
-    南1/5仓+8/8触顶=闲置。平衡:持仓<3且空槽>=3时,每小时最多2次补仓
-    额度,须中等以上信号|score|>=0.0025,补仓仍计入open_history且调用方
-    降杠杆档+减半保证金;同币冷却/4h上限不变。额度用完即回硬顶。"""
+    """M2-2.6空槽补仓额度:令牌桶硬顶防过度交易,补仓额度扩到持仓<5
+    分档收紧(见refill_terms)。不变量:每小时总尝试<=cap+4(南12/北14,
+    远低于36次/时旧bug),补仓每小时最多4次且仍计入open_history;
+    同币冷却/4h上限不变;补仓杠杆封顶+保证金打折,风险<正常仓。"""
     now=now or time.time()
     if hist_len < cap:
         return False  # 未触顶走正常通道,不消耗额度
-    if positions_count >= 3:
+    if hist_len >= cap + 4:
+        return False  # 总尝试硬顶,额度不能无限续
+    terms = refill_terms(plan_name, positions_count)
+    if terms is None:
         return False
-    if abs(float(score or 0)) < 0.0025:
+    if abs(float(score or 0)) < terms[0]:
         return False
     recent=[t for t in (refill_hist or []) if now-t < 3600]
-    return len(recent) < 2
+    return len(recent) < 4
 
 
 def migrate_loser_cooldowns(st, now=None):
@@ -1449,17 +1469,19 @@ class Engine:
                           "inst": sig["inst"], "positions": _pos_n,
                           "opens_last_hour": len(hist)})
             lev, lev_why = leverage_tier(plan_name, sig)
+            _refill_factor = 1.0
             if _refill:
-                lev = min(lev, 20 if plan_name == "nantianmen" else 10)
-                lev_why += ";空槽补仓降杠杆档"
+                _terms = refill_terms(plan_name, _pos_n)
+                lev = min(lev, _terms[1]); _refill_factor = _terms[2]
+                lev_why += f";空槽补仓降杠杆档(持仓{_pos_n},保证金x{_refill_factor})"
             sig = dict(sig); sig["leverage_tier_why"] = lev_why
             margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
             if _refill:
-                margin *= 0.5  # 补仓额度减半保证金,防触顶后报复性重仓
+                margin *= _refill_factor  # 补仓保证金打折,防触顶后报复性重仓
             sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
             margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
             # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
-            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * (0.5 if _refill else 1))
+            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * _refill_factor)
             margin = min(margin, plan["max_margin"])
             # M2-2.3风险预算恒定:名义帽=max_margin*基准杠杆(南1400/北3000),
             # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大

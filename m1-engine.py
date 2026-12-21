@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.5"
+ENGINE_VERSION = "M1-1.6"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,17 @@ PLANS["nantianmen"]["coins"] = ["DOGE", "SOL", "BCH", "XRP", "LTC", "ADA",
 NAN_COINS.update(PLANS["nantianmen"]["coins"])
 PLANS["nantianmen"]["hard_cut_cooldown_s"] = 120
 SAME_COIN_COOLDOWN_S = 30
+
+# M1-1.6 程序+策略整改（数据：北1小时已实现-95.9、开仓计数50次、pending23、
+# 信号缓存5分钟过期、落袋10秒连触发两次、NEAR开仓3秒被51169清跟踪）：
+# 策略收紧：北杠杆35→25、单仓上限200→120、弱开仓上限16→8、门槛0.0003→0.0008；
+# 南强杠杆50→35、单仓60→40、上限8→6、门槛0.0012→0.0016。北池剔除
+# 51004张数上限过小的INJ/OP（缩量后只剩粉尘仓），换TON/WIF。
+PLANS["beitianmen"].update(leverage=25, strong_leverage=25, max_margin=120,
+    add_cap=120, open_cap_hour=8, min_score=0.0008, risk_pct=0.02,
+    coins=["TON", "NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "WIF", "FIL", "AVAX"])
+PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
+    add_cap=40, open_cap_hour=6, min_score=0.0016)
 
 def _iso_ms(value):
     try:
@@ -52,6 +63,9 @@ class SafeLedger(Ledger):
     全平后以交易所 realizedPnl 一次入账，posId 去重，绝不估算。
     """
     def queue(self, inst, meta, est_pnl=None, reason="", close_sz=None, partial=False):
+        if any(q.get("inst") == inst and q.get("opened_at") == meta.get("opened_at")
+               for q in self.st["pending_realized"]):
+            return  # 同一仓只排一次 pending，防积压重复对账
         self.st["pending_realized"].append(
             {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
              "queued_at": now_iso(), "est_pnl": est_pnl, "attempts": 0,
@@ -174,7 +188,7 @@ class Engine:
 
     def signal(self, inst):
         cached = self._sig_cache.get(inst)
-        if cached and time.time() - cached[0] < 300:
+        if cached and time.time() - cached[0] < 60:
             return cached[1]
         rows = self.client.candles(inst)
         def tf(bar, limit=40):
@@ -310,6 +324,15 @@ class Engine:
             self.drop_tracking(inst)
 
     def confirm_closed(self, inst, meta, reason, est_pnl=None):
+        try:
+            age = time.time() - datetime.datetime.fromisoformat(
+                meta.get("opened_at") or "").timestamp()
+        except Exception:
+            age = 9999
+        if age < 90 and "51169" in str(reason):
+            self.log({"action": "open_unconfirmed_keep_tracking", "inst": inst,
+                      "plan": meta.get("plan"), "age_s": round(age, 1)})
+            return
         # M1真实数据口径：不推算盈亏，只排队等交易所平仓历史入账
         self.ledger.queue(inst, meta, est_pnl=None, reason=reason,
                           close_sz=float(meta.get("sz") or 0) or None)
@@ -586,7 +609,8 @@ class Engine:
                 continue
             # 浮盈先揣兜：南10%/北12% 保证金先落 1/4
             if (margin and upl >= margin * plan["pocket_quarter_pct"]
-                    and not self.st["pocket_done"].get(inst)):
+                    and not self.st["pocket_done"].get(inst)
+                    and time.time() - float(meta.get("last_pocket_ts") or 0) >= 180):
                 self.partial_close(inst, meta, sz, 0.25, "pocket_quarter", upl)
                 self.st["pocket_done"][inst] = True
                 continue
@@ -597,7 +621,8 @@ class Engine:
             if meta.get("protection_failed"):
                 lines = (0.85, 0.65)
             stage = int(self.st["take_stage"].get(inst) or 0)
-            if peak >= peak_min and stage < 2 and upl <= peak * lines[stage]:
+            if (peak >= peak_min and stage < 2 and upl <= peak * lines[stage]
+                    and time.time() - float(meta.get("last_pocket_ts") or 0) >= 180):
                 frac = 1 / 3 if stage == 0 else 0.5
                 if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
                     self.st["take_stage"][inst] = stage + 1
@@ -643,6 +668,7 @@ class Engine:
                 self.confirm_closed(inst, meta, "no_position_51169", upl)
             return False
         meta["sz"] = round(sz - close_sz, 8)
+        meta["last_pocket_ts"] = time.time()
         # M1-1.1：部分落袋不排 pending（旧逻辑错配历史入账）；全平后一次入账
         self.log({"action": reason, "inst": inst, "close_sz": close_sz,
                   "remaining_sz": meta["sz"], "upl": upl,

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.12"
+ENGINE_VERSION = "M1-1.13"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -716,7 +716,11 @@ class Engine:
                 if age_min >= 30 and margin and upl < margin * 0.02:
                     held = set(self.st["positions"])
                     stronger = False
-                    for coin in plan_coins:
+                    # 不变量：manage_positions 不得引用 open_new 的局部变量；
+                    # 轮动候选只用扫盘缓存（无缓存回退固定池），否则北弱仓满30m
+                    # 每轮 NameError 中断整轮、开仓被跳过（M1-1.11 实测）。
+                    rotate_coins = [r["coin"] for r in self._scan_cache[1][:8]] or plan["coins"]
+                    for coin in rotate_coins:
                         cand = coin + "-USDT-SWAP"
                         if cand in held:
                             continue
@@ -886,7 +890,9 @@ class Engine:
                               "opens_last_hour": opens_h, "slots": slots})
             min_score = min_score * float(rec.get("factor", 1.0))
             cands = []
-            for coin in plan["coins"]:
+            # 候选必须用上面算出的动态 plan_coins（北扫盘top8/南固定池+机会币），
+            # 遍历固定池等于动态扫盘从未生效。
+            for coin in plan_coins:
                 inst = coin + "-USDT-SWAP"
                 if inst in self.st["positions"]:
                     continue

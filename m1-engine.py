@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.33"
+ENGINE_VERSION = "M1-1.34"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -39,8 +39,8 @@ PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
 # 赢家放跑：先落袋门槛南10%->18%北12%->20%，回落线放宽(强0.6/0.4->0.45/0.3)，分批比例减小。
 for _pn in PLANS.values():
     _pn["same_dir_cap"] = 0.50
-PLANS["beitianmen"].update(open_cap_hour=8, pocket_quarter_pct=0.20)
-PLANS["nantianmen"].update(open_cap_hour=6, pocket_quarter_pct=0.18)
+PLANS["beitianmen"].update(open_cap_hour=8, pocket_quarter_pct=0.12)
+PLANS["nantianmen"].update(open_cap_hour=6, pocket_quarter_pct=0.10)
 PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != "UNI"]
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；

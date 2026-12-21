@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.7"
+ENGINE_VERSION = "M2-2.8"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -55,8 +55,9 @@ PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != 
 # 对小基数成立——普通仓位下大币15m波动常不够覆盖往返手续费(~0.1%名义)
 # 与硬砍距离,且与山寨同向相关性高=变相集中。但大币趋势最干净、流动性/
 # 价差/合约规格最稳,强趋势时是南仓最好的方向确认。故有条件加入而非
-# 普通扩池:见major_south_ok/caps——强信号+1H/30m同向+ATR够、最多1个
-# 大币仓、杠杆封顶35、保证金<=25/名义<=700(普通帽1400之半)。
+# 普通扩池:见major_south_ok/caps——强信号+1H/30m同向+ATR够、杠杆封顶35、
+# 保证金<=25/名义<=700(普通帽1400之半)。M2-2.8用户定:BTC/ETH最多1仓限制
+# 取消,两币可各开(走势同步随便);同步集中靠同向封顶50%部署预算+单仓帽兜底。
 # 北扫盘继续排除BTC/ETH(STOCK_TOKENS+南池双排除),南北互斥不变。
 MAJOR_COINS = {"BTC", "ETH"}
 PLANS["nantianmen"]["coins"] += ["BTC", "ETH"]
@@ -283,16 +284,15 @@ def leverage_tier(plan_name, sig):
 
 
 def major_south_ok(sig, held_major_count):
-    """M2-2.7南大币槽门槛(纯函数可测):BTC/ETH只做强趋势确认仓。
-    不变量:①最多1个大币仓(BTC/ETH二选一,防beta双倍集中);
-    ②|score|>=0.006强信号线,弱/中等信号不开(波动低拖累小基数);
-    ③1H与30m多周期与方向同号(趋势确认,非1m噪声);
-    ④ATR>=0.12%:波动太低时往返手续费0.1%名义吃掉全部预期。"""
+    """M2-2.7南大币槽门槛/M2-2.8取消最多1仓(用户定BTC/ETH可各开):
+    不变量:①|score|>=0.006强信号线,弱/中等信号不开(波动低拖累小基数);
+    ②1H与30m多周期与方向同号(趋势确认,非1m噪声);
+    ③ATR>=0.12%:波动太低时往返手续费0.1%名义吃掉全部预期;
+    ④同步集中不靠仓数限,靠同向封顶50%预算+单仓保证金/名义帽。
+    held_major_count保留参数兼容调用方,不再作门槛。"""
     coin = str(sig.get("inst") or "").split("-")[0]
     if coin not in MAJOR_COINS:
         return True
-    if held_major_count >= 1:
-        return False
     if abs(float(sig.get("score") or 0)) < 0.006:
         return False
     mtf = sig.get("mtf") or {}
@@ -1403,7 +1403,7 @@ class Engine:
                                   if _m["plan"] == "nantianmen"
                                   and _i.split("-")[0] in MAJOR_COINS)
                 if not major_south_ok(sig, _held_major):
-                    continue  # 大币弱信号/逆周期/已有大币仓:不开,防拖累与集中
+                    continue  # 大币弱信号/逆周期/波动不够:不开,防拖累
             if abs(sig["score"]) < 0.01:
                 seen = self.st.setdefault("signal_seen", {})
                 prev = seen.get(inst) or {}
@@ -1446,15 +1446,8 @@ class Engine:
         if _held_side:
             cands=[c for c in cands
                    if _held_side.get(c["side"],0) < budget_total*plan["same_dir_cap"]]
-        if plan_name == "nantianmen":
-            _seen_major = False; _dedup = []
-            for _c in cands:
-                if _c["inst"].split("-")[0] in MAJOR_COINS:
-                    if _seen_major:
-                        continue  # BTC/ETH同轮只取评分高者,最多1个大币仓
-                    _seen_major = True
-                _dedup.append(_c)
-            cands = _dedup
+        # M2-2.8:BTC/ETH同轮可各开,不再同轮只取一;同向封顶在下方
+        # same_dir_scales分配时执行,单仓帽见major_south_caps。
         chosen = cands[:slots]
         if not chosen:
             # 闲置可审计:空槽>=2且无候选时5分钟一条诊断,分清门槛/同向/冷却

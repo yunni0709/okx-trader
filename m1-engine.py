@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.42"
+ENGINE_VERSION = "M1-1.43"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -52,7 +52,7 @@ PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != 
 # 不能南北同持，归属按实际开仓计划记，北自动避开已持币）。
 STOCK_TOKENS = {"BTC", "ETH", "NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL",
     "SOXL", "SOXS", "SNDK", "MU", "SKHYNIX", "COIN", "MSTR", "HOOD",
-    "PLTR", "AMD", "INTC", "NFLX", "BABA", "PDD", "NIO", "XPEV", "LI"}
+    "LIT", "PLTR", "AMD", "INTC", "NFLX", "BABA", "PDD", "NIO", "XPEV", "LI"}
 
 def rank_universe(tickers, exclude_coins):
     rows = []

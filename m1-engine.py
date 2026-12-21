@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.4"
+ENGINE_VERSION = "M2-2.5"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -684,11 +684,11 @@ class Engine:
                          "pending_realized_booked",
                          "missing_position_history_booked"}
 
-    def log(self, obj):
-        # M2-2.3中央不变量(XRP strong_add fee/plan null复发):交易动作
-        # 行缺plan按跟踪仓/pending归属补,缺fee写0/estimated并标inferred,
-        # 空间永不再出现无归属无费用的交易行。调用方仍须传真实值,
-        # 这里只是最后防线,不冒充真实数据。
+    def _ensure_trade_row(self, obj):
+        # M2-2.5:中央不变量抽为可复用,snapshot输出时对recent副本再跑一遍。
+        # 根源:ADA/SUI strong_add(01:56)由本地M2-2.2生成,2.3中央兜底
+        # 从未在本地生效(2.2直跳2.4),旧行进空间后plan/fee全null;
+        # 只在log()兜底救不了已生成/恢复的旧行,输出侧必须再兜。
         _act0 = str(obj.get("action") or "")
         if obj.get("inst") and (_act0 in self.TRADE_FEE_ACTIONS
                                 or (_act0.startswith("pocket_")
@@ -703,6 +703,19 @@ class Engine:
                 obj["fee"] = 0
                 obj["fee_source"] = obj.get("fee_source") or "estimated"
                 obj["fee_inferred"] = True
+            if obj.get("fee") is not None and not obj.get("fee_source"):
+                obj["fee_source"] = "real" if ("booked" in _act0 or "already_counted" in _act0
+                                               or "drop_tracking" in _act0) else "estimated"
+                obj["fee_source_inferred"] = True
+        # pocket行:已入账realized为准,旧upl字段改名防空间误读未决浮盈
+        if _act0.startswith("pocket_") and obj.get("realized_pnl") is not None:
+            if "upl" in obj:
+                obj["upl_at_pocket"] = obj.pop("upl")
+            obj["pnl_kind"] = "realized"
+        return obj
+
+    def log(self, obj):
+        self._ensure_trade_row(obj)
         # M2-2.5费用来源不变量:凡带fee的行必须带fee_source real/estimated,
         # 缺失视为bug在中央log兜底推断并标inferred(历史入账=real,其余=estimated),
         # 禁止空间再出现来源未记录。推断不冒充原始字段,fee_source_inferred明示。
@@ -1764,7 +1777,7 @@ class Engine:
                               partial=True, order_ts_ms=_order_ts,
                               close_side=_close_side, pocket_reason=reason)
         _row = {"action": reason, "inst": inst, "plan": meta["plan"],
-                "close_sz": close_sz, "remaining_sz": meta["sz"], "upl": upl,
+                "close_sz": close_sz, "remaining_sz": meta["sz"], "upl_at_pocket": upl, "pnl_kind": "realized",
                 "fee": _pfee, "fee_source": _psrc,
                 "fee_counted_elsewhere": True,
                 "realized_pnl": _pnl,
@@ -2228,7 +2241,7 @@ class Engine:
                                   for q in self.st["pending_realized"][:30]], "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,
                 "plans": plans, "scan_top": self._scan_cache[1][:8],
                 "errors": self.errors[-10:],
-                "recent_actions": self.recent[-80:]}
+                "recent_actions": [self._ensure_trade_row(dict(r)) for r in self.recent[-80:]]}
         atomic_write_json(self.snapshot_path, snap)
         return snap
 

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.22"
+ENGINE_VERSION = "M2-2.23"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,21 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.23保本线未扣往返手续费复发(07:44巡检:北XLM名义2999.7
+# 往返真实费2.9992约4%保证金,旧保本SL仅偏移入场0.05%只够一边
+# taker费,锁利毛额约+0.8扣费净负;pocket_stage1在整仓浮盈回吐
+# 至+1.43时落袋入账-0.0437,余仓4秒后missing入账-3.3738,同
+# 01:34 BTC/05:44 OP第三次)。根源类:落袋/保本全按毛浮盈判,
+# 成本不变量缺失;且try_breakeven一次置位、place_algo重试可按
+# 现价放宽SL,假保本后不再重试;trim类partial_close也误触发保本。
+# 不变量:保本价=入场价向盈利侧偏移往返费(双边taker各0.05%)+
+# 滑点缓冲0.05%=0.15%名义,净额>=0才称保本;任一pocket触发
+# (quarter/stage/partial_close终闸)恒要求当前整仓净浮盈(已入账
+# 落袋+浮盈-往返成本)>0,peak达标但当前回吐至成本下不落袋;
+# mark未越净保本价不挂单不置breakeven_done,越过后下轮再试;
+# 保本挂单失败恒恢复并重挂旧保护,重试放宽恒不越净保本线;
+# trim(名义帽/失败线守卫)只降风险不触发保本;strong_add后
+# 均价/张数变,恒清breakeven_done并按新张数重挂单份保护。
 # M2-2.22输家冷却豁免绕过/近失败线满仓(06:34巡检:北LINK missing
 # 入账-22.6677登记loser_cooldown至06:54,73秒后cooldown_exempt强
 # 信号同币重开;南live63.05距失败线60仅3.05却5仓全空保证金占
@@ -496,6 +511,31 @@ def est_close_net_pnl(upl, notional, pocket_booked=0.0):
     -0.71为输家,旧版按毛浮盈登记盈利短冷却300s致快速重开。"""
     return round(float(pocket_booked or 0) + float(upl or 0)
                  - abs(float(notional or 0)) * 0.0005, 4)
+
+TAKER_FEE_RATE = 0.0005
+BREAKEVEN_SLIPPAGE_PCT = 0.0005
+BREAKEVEN_COST_PCT = 2 * TAKER_FEE_RATE + BREAKEVEN_SLIPPAGE_PCT
+
+def roundtrip_cost_est(notional):
+    """往返成本估算:开+平双边taker费+滑点缓冲=0.15%名义。
+    XLM名义2999.7成本4.50(真实往返费2.9992+滑点缓冲1.50)。"""
+    return round(abs(float(notional or 0)) * BREAKEVEN_COST_PCT, 4)
+
+def breakeven_sl_price(entry, side):
+    """净保本SL:入场价向盈利侧偏移往返成本0.15%。
+    多单在入场上方、空单在入场下方;旧版0.05%只够一边费。"""
+    entry = float(entry or 0)
+    if entry <= 0:
+        return 0.0
+    return entry * (1 + BREAKEVEN_COST_PCT if side == "long"
+                    else 1 - BREAKEVEN_COST_PCT)
+
+def pocket_net_terms(upl, notional, pocket_booked=0.0):
+    """落袋/保本净额口径:(往返成本,净浮盈,是否可落袋)。
+    整仓净浮盈=已入账落袋+当前浮盈-往返成本,>0才可落袋/保本。"""
+    cost = roundtrip_cost_est(notional)
+    net = round(float(pocket_booked or 0) + float(upl or 0) - cost, 4)
+    return cost, net, net > 0
 
 def recent_rotate_loser(st, inst, now=None):
     """近期轮动输家(净估盈/入账为负且冷却未到期)不享豁免。"""
@@ -1885,6 +1925,12 @@ class Engine:
             return False
         tick = float(self.instrument(inst)["tickSz"])
         tp, sl = rebuild_tp_sl(meta["side"], px, 0.006, min(0.0045, 0.25/max(1,int(meta.get("leverage") or 25))), tick)
+        if self.st.get("breakeven_done", {}).get(inst):
+            # M2-2.23已保本仓补保护恒不越净保本线重建更差SL
+            _be = breakeven_sl_price(meta.get("price") or meta.get("entry"),
+                                     meta["side"])
+            if _be:
+                sl = max(sl, _be) if meta["side"] == "long" else min(sl, _be)
         meta["tp"], meta["sl"] = tp, sl
         return self.place_algo_protection(inst, meta)
 
@@ -1904,6 +1950,9 @@ class Engine:
                 continue
             direction = 1 if meta["side"] == "long" else -1
             new_sl = entry * (1 - direction * cap)
+            if self.st.get("breakeven_done", {}).get(inst):
+                _be = breakeven_sl_price(entry, meta["side"])
+                new_sl = max(new_sl, _be) if direction > 0 else min(new_sl, _be)
             # 先撤旧algo再挂新,防双保护单;撤失败不挂新并记录
             try:
                 algos = []
@@ -1962,7 +2011,7 @@ class Engine:
                       "error": str(e)[:150]})
             return 0, 0.0
 
-    def place_algo_protection(self, inst, meta):
+    def place_algo_protection(self, inst, meta, allow_loosen=True):
         # M2-2.20恒先撤旧保护再挂新:单份保护不变量,防收养/保本/
         # 收紧多路径叠加全量algo占用reduce-only额度堵死平仓。
         self.cancel_pending_algos(inst, "replace_protection")
@@ -1982,8 +2031,18 @@ class Engine:
             # TP/SL触发价被现价穿越(51277/51278)时按现价放宽距离重试一次，防中止循环
             try:
                 px = self.mark_px(inst) or float(meta.get("price") or 0)
-                if px:
+                if px and allow_loosen:
                     tp, sl = rebuild_tp_sl(meta["side"], px, 0.012, min(0.009, 0.25/max(1,int(meta.get("leverage") or 25))), tick)
+                    # M2-2.23重试放宽恒不越净保本线:已保本仓重挂
+                    # (partial/trim/add后)不得被现价重建打回毛保本下
+                    _be = breakeven_sl_price(meta.get("price") or meta.get("entry"),
+                                             meta["side"])
+                    _cur_sl = float(meta.get("sl") or 0)
+                    _locked = bool(_be and _cur_sl and (
+                        _cur_sl >= _be if meta["side"] == "long"
+                        else _cur_sl <= _be))
+                    if _locked:
+                        sl = max(sl, _be) if meta["side"] == "long" else min(sl, _be)
                     meta["tp"], meta["sl"] = tp, sl
                     body["tpTriggerPx"] = fmt(tp, tick)
                     body["slTriggerPx"] = fmt(sl, tick)
@@ -2663,15 +2722,29 @@ class Engine:
                         if _arej:
                             _arow["fee_magnitude_rejected"] = True
                         self.log(_arow)
+                        # M2-2.23加仓后张数/均价变:旧保本失效恒清
+                        # 置位待净额达标重锁,保护按新张数重挂单份
+                        # (旧algo张数=加仓前,新增部分裸奔)
+                        self.st["breakeven_done"].pop(inst, None)
+                        _reok = self.place_algo_protection(inst, meta)
+                        self.log({"action": "protection_replaced_after_strong_add",
+                                  "inst": inst, "plan": meta["plan"],
+                                  "sz": meta["sz"], "ok": bool(_reok)})
                     except Exception as e:
                         self._blacklist_untradable(inst, e)  # M2-2.13加仓51121登记规格冷却
                         self.errors.append({"inst": inst, "error": str(e)[:150]})
                 continue
-            # 浮盈先揣兜：南10%/北12% 保证金先落 1/4
+            # M2-2.23落袋/保本净额口径:当前整仓净浮盈>0才落袋
+            _notional_now = float(p.get("notionalUsd") or meta.get("notional")
+                                  or margin * float(meta.get("leverage") or 0))
+            _rt_cost, _net_upl, _pocket_net_ok = pocket_net_terms(
+                upl, _notional_now,
+                _pocket_booked_amount(self.st, inst, meta.get("opened_at")))
+            # 浮盈先揣兜：南12%/北15% 保证金先落 1/4
             _quarantined = bool(meta.get("quarantine") or self._is_blacklisted(inst)
                 or any(not q.get("partial") and q.get("inst") == inst
                        for q in self.st.get("pending_realized") or []))
-            if (not _quarantined and margin and upl >= margin * plan["pocket_quarter_pct"]
+            if (not _quarantined and _pocket_net_ok and margin and upl >= margin * plan["pocket_quarter_pct"]
                     and not self.st["pocket_done"].get(inst)
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 # 只在落袋成功后置位:51169整仓已消失时confirm_closed
@@ -2682,18 +2755,21 @@ class Engine:
             # 高点回落分批落袋（强趋势放宽、弱趋势早落；保护失败时收紧）
             peak_min = max(plan["pocket_min_peak"], 10) if (mode == "strong"
                          and meta["plan"] == "beitianmen") else plan["pocket_min_peak"]
+            peak_min = max(peak_min, _rt_cost)  # M2-2.23峰值先覆盖往返成本
             lines = {"strong": (0.45, 0.3), "normal": (0.55, 0.4), "weak": (0.75, 0.55)}[mode]
             if meta.get("protection_failed"):
                 lines = (0.85, 0.65)
             stage = int(self.st["take_stage"].get(inst) or 0)
-            if (not _quarantined and peak >= peak_min and stage < 2 and 0 < upl <= peak * lines[stage]
+            if (not _quarantined and _pocket_net_ok and peak >= peak_min and stage < 2 and 0 < upl <= peak * lines[stage]
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 frac = 0.25 if stage == 0 else 1 / 3
                 if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
                     self.st["take_stage"][inst] = stage + 1
                 continue
-            if peak >= peak_min and not self.st["breakeven_done"].get(inst):
-                self.try_breakeven(inst, meta)
+            if (peak >= peak_min and _pocket_net_ok
+                    and not self.st["breakeven_done"].get(inst)):
+                self.try_breakeven(inst, meta, upl=upl,
+                                   notional=_notional_now)
             # M2-2.4南超时止损:南输家持仓23-44m(ATOM/DOT/ARB)磨到硬砍;
             # 持有>=25m仍浮亏且峰值未到落袋线=信号未验证,平仓滚动不磨。
             if meta["plan"] == "nantianmen":
@@ -2822,6 +2898,23 @@ class Engine:
                       "fee_counted_elsewhere": True})
 
     def partial_close(self, inst, meta, sz, frac, reason, upl):
+        # M2-2.23落袋终闸:任一pocket路径恒要求当前整仓净浮盈>0
+        # (已入账落袋+浮盈>往返成本);trim类只降风险不受此闸。
+        _notional_before = float(meta.get("notional") or 0)
+        if reason.startswith("pocket"):
+            _cost, _net, _ok = pocket_net_terms(
+                upl, _notional_before,
+                _pocket_booked_amount(self.st, inst, meta.get("opened_at")))
+            if not _ok:
+                if time.time() - float(meta.get("pocket_defer_log_ts") or 0) >= 300:
+                    meta["pocket_defer_log_ts"] = time.time()
+                    self.log({"action": "pocket_deferred_below_net_breakeven",
+                              "inst": inst, "plan": meta.get("plan"),
+                              "reason": reason, "upl": upl,
+                              "notional": _notional_before,
+                              "roundtrip_cost_est": _cost,
+                              "net_upl_est": _net})
+                return False
         spec = self.instrument(inst)
         close_sz = quantize_sz(sz * frac, spec["lotSz"])  # M2-2.13落袋同量化
         if close_sz <= 0 or close_sz >= sz or close_sz < float(spec.get("minSz") or 0):
@@ -2866,21 +2959,62 @@ class Engine:
         self.log(_row)
         # M2-2.4落袋后余仓立即保本:数据DOT/BTC落袋后余仓反转,全平入账
         # 由盈转亏(-4.40/-0.58);赢家ALGO落袋+保本才守住+8.96。
-        if not self.st["breakeven_done"].get(inst):
-            self.try_breakeven(inst, meta)
+        # M2-2.23仅pocket触发保本,trim(名义帽/失败线守卫)不触发;
+        # 余仓净额按余仓浮盈/余仓名义+已入账落袋判,未达标下轮再试。
+        if reason.startswith("pocket") and not self.st["breakeven_done"].get(inst):
+            _remain_upl = upl * (meta["sz"] / sz if sz else 1)
+            self.try_breakeven(inst, meta, upl=_remain_upl,
+                               notional=float(meta.get("notional") or 0))
         return True
 
-    def try_breakeven(self, inst, meta):
-        """保本止损：改 algo 止损到入场价；失败有替代保护（收紧落袋）并记录，不反复跳过。"""
-        self.st["breakeven_done"][inst] = True   # 只试一次，失败走替代保护
-        entry = float(meta.get("price") or 0)
+    def try_breakeven(self, inst, meta, upl=None, notional=None):
+        """净保本止损(M2-2.23):SL=入场价向盈利侧偏移往返费+滑点
+        0.15%名义,净额>=0才称保本。mark未越净保本价/净浮盈<=0
+        不挂单不置位(下轮价格回来再试,旧版一次置位假保本);
+        挂单恒不放宽重试,失败恢复并重挂旧保护防裸仓。"""
+        if self.st["breakeven_done"].get(inst):
+            return True
+        entry = float(meta.get("price") or meta.get("entry") or 0)
         if not entry:
-            return
-        old_sl = meta.get("sl")
-        meta["sl"] = entry * (1.0005 if meta["side"] == "long" else 0.9995)
-        if not self.place_algo_protection(inst, meta):
-            meta["sl"] = old_sl
-            self.log({"action": "breakeven_failed_fallback_tighten_pocket", "inst": inst})
+            return False
+        be_sl = breakeven_sl_price(entry, meta["side"])
+        _notional = float(notional or meta.get("notional") or 0)
+        _cost, _net, _net_ok = (pocket_net_terms(
+            upl, _notional,
+            _pocket_booked_amount(self.st, inst, meta.get("opened_at")))
+            if upl is not None else (roundtrip_cost_est(_notional), None, True))
+        mark = self.mark_px(inst) or 0
+        _crossed = bool(mark) and (mark > be_sl if meta["side"] == "long"
+                                   else mark < be_sl)
+        if not _net_ok or (mark and not _crossed):
+            if time.time() - float(meta.get("breakeven_defer_log_ts") or 0) >= 300:
+                meta["breakeven_defer_log_ts"] = time.time()
+                self.log({"action": "breakeven_deferred_below_net_cost",
+                          "inst": inst, "plan": meta.get("plan"),
+                          "side": meta["side"], "entry": entry,
+                          "breakeven_sl": round(be_sl, 8), "mark": mark,
+                          "upl": upl, "notional": _notional,
+                          "roundtrip_cost_est": _cost, "net_upl_est": _net})
+            return False
+        old_sl, old_tp = meta.get("sl"), meta.get("tp")
+        meta["sl"] = be_sl
+        if self.place_algo_protection(inst, meta, allow_loosen=False):
+            self.st["breakeven_done"][inst] = True
+            meta["breakeven_sl"] = be_sl
+            self.log({"action": "breakeven_set_net_of_costs", "inst": inst,
+                      "plan": meta.get("plan"), "side": meta["side"],
+                      "entry": entry, "breakeven_sl": round(be_sl, 8),
+                      "cost_pct": BREAKEVEN_COST_PCT,
+                      "notional": _notional,
+                      "roundtrip_cost_est": _cost, "net_upl_est": _net})
+            return True
+        meta["sl"], meta["tp"] = old_sl, old_tp
+        _reok = self.place_algo_protection(inst, meta) if old_sl else False
+        self.log({"action": "breakeven_failed_fallback_tighten_pocket",
+                  "inst": inst, "plan": meta.get("plan"),
+                  "breakeven_sl": round(be_sl, 8), "old_sl": old_sl,
+                  "old_protection_replaced": bool(_reok)})
+        return False
 
     def register_hard_cut(self, inst, meta):
         plan = PLANS[meta["plan"]]

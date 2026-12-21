@@ -1,0 +1,703 @@
+"""事件驱动交易引擎：周期硬上限、三源交叉、51169清幻影仓、开仓fail-closed、幂等clOrdId。
+GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
+import datetime, json, os, re, sys, threading, time
+from . import VERSION
+from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
+    SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
+    ema, round_step, fmt, cl_ord_id, estimate_upl, rebuild_tp_sl, quality_gate,
+    risk_capped_margin, same_dir_scales, signal_from_candles)
+from .okx_client import OkxError, MarketCache
+from .config_migrate import HERE, StateStore, atomic_write_json, now_iso
+from .ledger import Ledger
+from .updater import Updater
+
+class EventBus:
+    def __init__(self): self._subs=[]
+    def subscribe(self, fn): self._subs.append(fn)
+    def emit(self, kind, payload):
+        for fn in list(self._subs):
+            try: fn(kind, payload)
+            except Exception: pass  # 订阅者(GUI)异常绝不堵引擎
+
+class Engine:
+    def __init__(self, cfg, client, state_path=None, snapshot_path=None, log_path=None, bus=None):
+        self.cfg, self.client = cfg, client
+        self.bus = bus or EventBus()
+        self.store = StateStore(state_path or os.path.join(HERE, "state_app.json"), legacy_candidates=[])  # M1账本全新，不迁旧轮
+        self.snapshot_path = snapshot_path or os.path.join(HERE, "snapshot_app.json")
+        self.log_path = log_path or os.path.join(HERE, "trades_app.jsonl")
+        self.st = self.store.load()
+        self.recent, self.errors = [], []
+        self.ledger = Ledger(self.st, self.log)
+        self.market = MarketCache(client)
+        self._sig_cache, self._inst_cache = {}, {}
+        self.paused_open = False      # GUI: 暂停开仓
+        self.close_only = False       # GUI: 只平仓模式
+        self.running = False
+        self._stop = threading.Event()
+        self.last_snapshot = None
+        self.updater = Updater(cfg.update_url, os.path.abspath(__file__), self.log,
+                               getattr(cfg, "update_check_seconds", 60))
+
+    def log(self, obj):
+        obj = {"ts": now_iso(), **obj}
+        self.recent.append(obj); del self.recent[:-30]
+        self.bus.emit("log", obj)
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    # ---- 行情（批量缓存）----
+    def tickers(self):
+        return self.market.tickers()
+    def mark_px(self, inst):
+        return self.market.mark_px(inst)
+
+    def instrument(self, inst):
+        if inst not in self._inst_cache:
+            self._inst_cache[inst] = self.client.instrument(inst)
+        return self._inst_cache[inst]
+
+    def signal(self, inst):
+        cached = self._sig_cache.get(inst)
+        if cached and time.time() - cached[0] < 300:
+            return cached[1]
+        rows = self.client.candles(inst)
+        def tf(bar, limit=40):
+            try:
+                cc = [float(r[4]) for r in self.client.candles(inst, bar, limit)]
+                return ema(cc, 9) / ema(cc, 21) - 1
+            except Exception:
+                return 0.0
+        t1d, t1h, t30 = tf("1D"), tf("1H"), tf("30m")
+        try:
+            c1 = [float(r[4]) for r in self.client.candles(inst, "1m", 10)]
+            mom1 = c1[-1] / c1[-6] - 1 if len(c1) >= 6 else 0.0
+        except Exception:
+            mom1 = 0.0
+        mtf_add = t1d * 1.5 + t1h * 2 + t30 * 1.5 + mom1 * 1.0   # S3.3 多周期权重
+        sig = signal_from_candles(rows, mtf_add)
+        sig.update(inst=inst, trend_1h=t1h,
+                   mtf={"1d": round(t1d, 5), "1h": round(t1h, 5),
+                        "30m": round(t30, 5), "1m_mom": round(mom1, 5)})
+        try:
+            sig["funding"] = self.client.funding(inst)
+        except Exception:
+            sig["funding"] = 0.0
+        self._sig_cache[inst] = (time.time(), sig)
+        return sig
+
+    # ---- 持仓真相与对账 ----
+    def adopt_orphans(self, live):
+        for p in live:
+            inst = p["instId"]
+            if inst in self.st["positions"]:
+                continue
+            coin = inst.split("-")[0]
+            plan = "nantianmen" if coin in NAN_COINS else "beitianmen"
+            side = "long" if float(p.get("pos") or 0) > 0 else "short"
+            if p.get("posSide") in ("long", "short"):
+                side = p["posSide"]
+            avg = float(p.get("avgPx") or 0)
+            self.st["positions"][inst] = {
+                "plan": plan, "side": side, "price": avg, "entry": avg,
+                "sz": abs(float(p.get("pos") or 0)),
+                "margin_est": float(p.get("margin") or 0),
+                "notional": float(p.get("notionalUsd") or 0),
+                "leverage": int(float(p.get("lever") or PLANS[plan]["leverage"])),
+                "tp": 0, "sl": 0, "opened_at": now_iso(), "adopted": True}
+            self.log({"action": "orphan_adopted", "inst": inst, "plan": plan, "side": side})
+            self.ensure_protection(inst)   # 残仓 tp/sl 为空必须补保护
+
+    def reconcile_missing(self, live_by):
+        """漏报处理：51169 证据或历史候选确认平仓；否则保留跟踪防叠仓、估算单独计。"""
+        for inst in list(self.st["positions"]):
+            meta = self.st["positions"][inst]
+            if inst in live_by:
+                self.st["missing_count"].pop(inst, None)
+                meta.pop("fallback_no_position", None)
+                lp = live_by[inst]
+                if not meta.get("price") and lp.get("avgPx"):
+                    meta["price"] = meta["entry"] = float(lp["avgPx"])
+                if not meta.get("sz") and lp.get("pos"):
+                    meta["sz"] = abs(float(lp["pos"]))
+                continue
+            mc = self.st["missing_count"]
+            mc[inst] = int(mc.get(inst, 0)) + 1
+            if meta.get("fallback_no_position") and mc[inst] >= MISSING_CONFIRM_ROUNDS:
+                self.confirm_closed(inst, meta, "no_position_51169")
+            elif mc[inst] >= MISSING_CONFIRM_ROUNDS:
+                # 穿 TP/SL 或触硬砍线时兜底平仓以证存续；51169 即转确认平仓
+                est = estimate_upl(meta, self.mark_px(inst))
+                plan = PLANS[meta["plan"]]
+                line = min(plan["hard_cut_usdt"],
+                           float(meta.get("margin_est") or 0) * plan["hard_cut_pct"] or plan["hard_cut_usdt"])
+                px, entry = self.mark_px(inst), float(meta.get("price") or 0)
+                direction = 1 if meta["side"] == "long" else -1
+                tp = float(meta.get("tp") or 0)
+                tp_crossed = bool(tp and entry and (tp - entry) * direction > 0
+                                  and (px - tp) * direction >= 0)
+                if est is not None and (tp_crossed or est <= -line):
+                    try:
+                        self.close_position(inst, meta, "missing_fallback")
+                        self.confirm_closed(inst, meta, "fallback_close_ok", est)
+                    except OkxError as e:
+                        if "51169" in str(e):
+                            meta["fallback_no_position"] = True
+                            self.confirm_closed(inst, meta, "no_position_51169", est)
+                        else:
+                            self.errors.append({"inst": inst, "error": str(e)[:150]})
+                else:
+                    self.log({"action": "position_missing_keep_tracking", "inst": inst,
+                              "missing_count": mc[inst], "source": "unverified"})
+
+    def confirm_closed(self, inst, meta, reason, est_pnl=None):
+        # M1真实数据口径：不推算盈亏，只排队等交易所平仓历史入账
+        self.ledger.queue(inst, meta, est_pnl=None)
+        self.log({"action": "position_confirmed_closed", "inst": inst,
+                  "plan": meta["plan"], "reason": reason})
+        self.st["cooldown_until"][inst] = time.time() + 600
+        self.drop_tracking(inst)
+
+    def drop_tracking(self, inst):
+        self.st["positions"].pop(inst, None)
+        self.st["missing_count"].pop(inst, None)
+        for k in ("peak_upl", "take_stage", "pocket_done", "add_done", "breakeven_done"):
+            self.st[k].pop(inst, None)     # 落袋/加仓状态随平仓清零，重开可再触发
+
+    # ---- 下单 ----
+    def order_body(self, inst, side, sz, reduce_only=False, attach=None, plan_name=""):
+        spec = self.instrument(inst)
+        body = {"instId": inst, "tdMode": "isolated",
+                "side": ("sell" if side == "long" else "buy") if reduce_only
+                        else ("buy" if side == "long" else "sell"),
+                "ordType": "market", "sz": fmt(sz, float(spec["lotSz"])),
+                "clOrdId": cl_ord_id(plan_name, inst, side + ("_close" if reduce_only else ""))}
+        if reduce_only:
+            body["reduceOnly"] = "true"
+        if self.client.pos_mode() == "long_short_mode":
+            body["posSide"] = side
+        if attach:
+            body["attachAlgoOrds"] = [attach]
+        return body
+
+    def set_leverage_ladder(self, inst, desired, side):
+        last = None
+        for lev in [desired] + [x for x in LEVERAGE_LADDER if x < desired]:
+            try:
+                self.client.set_leverage(inst, lev, side)
+                if lev != desired:
+                    self.log({"action": "leverage_downgrade", "inst": inst,
+                              "desired": desired, "actual": lev})
+                return lev
+            except OkxError as e:
+                last = e
+                if "59102" in str(e) or "maximum" in str(e):
+                    continue
+                raise
+        raise last
+
+    def ensure_protection(self, inst):
+        """无 TP/SL 的仓（孤儿/残仓）补挂 algo 保护；失败记录并收紧落袋。"""
+        meta = self.st["positions"].get(inst)
+        if not meta or (meta.get("tp") and meta.get("sl")):
+            return True
+        px = self.mark_px(inst) or float(meta.get("price") or 0)
+        if not px:
+            return False
+        tick = float(self.instrument(inst)["tickSz"])
+        tp, sl = rebuild_tp_sl(meta["side"], px, 0.006, 0.0045, tick)
+        meta["tp"], meta["sl"] = tp, sl
+        return self.place_algo_protection(inst, meta)
+
+    def place_algo_protection(self, inst, meta):
+        spec = self.instrument(inst); tick = float(spec["tickSz"])
+        body = {"instId": inst, "tdMode": "isolated", "ordType": "oco",
+                "side": "sell" if meta["side"] == "long" else "buy",
+                "sz": fmt(float(meta.get("sz") or 0), float(spec["lotSz"])),
+                "reduceOnly": "true",
+                "tpTriggerPx": fmt(meta["tp"], tick), "tpOrdPx": "-1",
+                "slTriggerPx": fmt(meta["sl"], tick), "slOrdPx": "-1",
+                "algoClOrdId": cl_ord_id(meta["plan"], inst, meta["side"] + "_algo")}
+        if self.client.pos_mode() == "long_short_mode":
+            body["posSide"] = meta["side"]
+        try:
+            self.client.algo_order(body)
+            return True
+        except Exception as e:
+            self.log({"action": "algo_protection_failed", "inst": inst, "error": str(e)[:150]})
+            meta["protection_failed"] = True   # 替代保护：落袋线收紧（见 manage_positions）
+            return False
+
+    def open_position(self, plan_name, sig, margin, leverage):
+        inst, side = sig["inst"], sig["side"]
+        # 开仓前单币实际持仓复查 fail-closed（防叠仓）
+        try:
+            actual = self.client.positions(inst)
+        except Exception as e:
+            self.log({"action": "open_skip_position_check_failed", "inst": inst,
+                      "error": str(e)[:150]})
+            return False
+        if actual:
+            self.log({"action": "open_skip_actual_position_exists", "inst": inst})
+            return False
+        spec = self.instrument(inst)
+        max_lev = int(float(spec.get("lever") or leverage))
+        leverage = self.set_leverage_ladder(inst, min(leverage, max_lev), side)
+        ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
+        lot, min_sz, tick = float(spec["lotSz"]), float(spec["minSz"]), float(spec["tickSz"])
+        price = self.mark_px(inst) or sig["price"]
+        sz = round_step(margin * leverage / (price * ct), lot)
+        if sz < min_sz:
+            return False
+        plan = PLANS[plan_name]
+        sl_pct = min(max(sig["atr_pct"] * 1.0, 0.0035), 0.7 / leverage)
+        tp_pct = max(sl_pct * 1.8, 0.0045, sig["atr_pct"] * plan["tp_atr_mult"])
+        tp, sl = rebuild_tp_sl(side, price, tp_pct, sl_pct, tick)
+        attach = {"attachAlgoClOrdId": cl_ord_id(plan_name, inst, side + "_tpsl"),
+                  "tpTriggerPx": fmt(tp, tick), "tpOrdPx": "-1",
+                  "slTriggerPx": fmt(sl, tick), "slOrdPx": "-1"}
+        meta = {"plan": plan_name, "side": side, "price": price, "entry": price,
+                "sz": round(sz, 8), "margin_est": round(sz * price * ct / leverage, 2),
+                "notional": round(sz * price * ct, 2), "leverage": leverage,
+                "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5)}
+        try:
+            self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
+        except OkxError as e:
+            msg = str(e)
+            if "51004" in msg:      # 张数超限：缩到上限 95% 重试一次
+                m = re.search(r"more than ([\d.]+)", msg)
+                if not m:
+                    raise
+                sz = round_step(float(m.group(1)) * 0.95, lot)
+                if sz < min_sz:
+                    return False
+                meta["sz"] = round(sz, 8)
+                meta["notional"] = round(sz * price * ct, 2)
+                meta["margin_est"] = round(meta["notional"] / leverage, 2)
+                self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
+            elif any(c in msg for c in ("51050", "51052", "51053")):
+                # TP/SL 拒单降级：按最新 mark 重建重试；再拒则裸开+algo 补挂；补挂失败立即平仓
+                price = self.mark_px(inst) or price
+                tp, sl = rebuild_tp_sl(side, price, tp_pct, sl_pct, tick)
+                meta.update(tp=tp, sl=sl, price=price, entry=price)
+                attach.update(tpTriggerPx=fmt(tp, tick), slTriggerPx=fmt(sl, tick))
+                try:
+                    self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
+                except OkxError:
+                    self.client.order(self.order_body(inst, side, sz, plan_name=plan_name))
+                    self.st["positions"][inst] = meta
+                    if not self.place_algo_protection(inst, meta):
+                        self.close_position(inst, meta, "no_protection_abort")
+                        self.drop_tracking(inst)
+                        self.log({"action": "open_aborted_no_protection", "inst": inst})
+                        return False
+                    self._record_open(plan_name, inst)
+                    return True
+            else:
+                raise
+        self.st["positions"][inst] = meta
+        self._record_open(plan_name, inst)
+        self.log({"action": "open", "plan": plan_name, "inst": inst, "side": side,
+                  "margin_est": meta["margin_est"], "leverage": leverage, "tp": tp, "sl": sl})
+        return True
+
+    def _record_open(self, plan_name, inst):
+        self.st["open_history"].setdefault(plan_name, []).append(time.time())
+        self.st["last_open_ts"][plan_name + ":" + inst] = time.time()
+
+    def close_position(self, inst, meta, reason, sz=None):
+        sz = sz or float(meta.get("sz") or 0)
+        self.client.order(self.order_body(inst, meta["side"], sz, reduce_only=True,
+                                          plan_name=meta["plan"]))
+        self.log({"action": "close", "inst": inst, "plan": meta["plan"], "reason": reason, "sz": sz})
+
+    # ---- 持仓管理：硬砍/落袋/加仓/轮动 ----
+    def manage_positions(self, live_by):
+        # 急跌预检：先硬砍全部 live 仓，再做慢动作
+        for inst, meta in list(self.st["positions"].items()):
+            p = live_by.get(inst)
+            if not p:
+                continue
+            plan = PLANS[meta["plan"]]
+            upl = float(p.get("upl") or 0)
+            margin = float(p.get("margin") or meta.get("margin_est") or 0)
+            line = min(plan["hard_cut_usdt"], margin * plan["hard_cut_pct"]) if margin else plan["hard_cut_usdt"]
+            if upl <= -line:
+                try:
+                    self.close_position(inst, meta, "hard_cut", abs(float(p["pos"])))
+                except OkxError as e:
+                    if "51169" in str(e):
+                        self.confirm_closed(inst, meta, "no_position_51169", upl)
+                    continue
+                self.register_hard_cut(inst, meta)
+                self.ledger.queue(inst, meta, est_pnl=upl)
+                self.drop_tracking(inst)
+                live_by.pop(inst, None)
+        # 同向崩盘：同计划同方向合计浮亏超线砍最差 2 仓
+        for plan_name, crash_line in (("beitianmen", 25), ("nantianmen", 3)):
+            for side in ("long", "short"):
+                rows = [(float(live_by[i].get("upl") or 0), i)
+                        for i, m in self.st["positions"].items()
+                        if m["plan"] == plan_name and m["side"] == side and i in live_by]
+                if rows and sum(r[0] for r in rows) <= -crash_line:
+                    for upl, inst in sorted(rows)[:2]:
+                        meta = self.st["positions"][inst]
+                        try:
+                            self.close_position(inst, meta, "crash_de_risk",
+                                                abs(float(live_by[inst]["pos"])))
+                        except Exception:
+                            continue
+                        self.register_hard_cut(inst, meta)
+                        self.ledger.queue(inst, meta, est_pnl=upl)
+                        self.drop_tracking(inst); live_by.pop(inst, None)
+        # 落袋 / 强势加仓 / 弱仓轮动
+        for inst, meta in list(self.st["positions"].items()):
+            p = live_by.get(inst)
+            if not p:
+                continue
+            plan = PLANS[meta["plan"]]
+            upl = float(p.get("upl") or 0)
+            margin = float(p.get("margin") or meta.get("margin_est") or 0)
+            sz = abs(float(p.get("pos") or meta.get("sz") or 0))
+            peak = max(float(self.st["peak_upl"].get(inst) or 0), upl)
+            self.st["peak_upl"][inst] = peak
+            try:
+                sig = self.signal(inst)
+                mom = sig["mtf"]["1m_mom"] * (1 if meta["side"] == "long" else -1)
+            except Exception:
+                mom = 0.0
+            mode = "strong" if mom >= 0.0015 else "weak" if mom <= 0.0003 else "normal"
+            # 强势加仓：浮盈>10%保证金+强趋势，加 50% 一次，不加亏损仓
+            if (margin and upl > margin * 0.10 and mode == "strong"
+                    and not self.st["add_done"].get(inst)
+                    and margin * 1.5 <= plan["add_cap"]):
+                add_margin = margin * 0.5
+                price = self.mark_px(inst) or meta["price"]
+                spec = self.instrument(inst)
+                ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
+                add_sz = round_step(add_margin * meta["leverage"] / (price * ct),
+                                    float(spec["lotSz"]))
+                if add_sz > 0:
+                    try:
+                        self.client.order(self.order_body(inst, meta["side"], add_sz,
+                                                          plan_name=meta["plan"]))
+                        meta["sz"] = round(sz + add_sz, 8)
+                        meta["margin_est"] = round(margin + add_margin, 2)
+                        meta["notional"] = round(float(meta.get("notional") or 0)
+                                                 + add_sz * price * ct, 2)
+                        self.st["add_done"][inst] = True
+                        self.log({"action": "strong_add", "inst": inst, "add_margin": add_margin})
+                    except Exception as e:
+                        self.errors.append({"inst": inst, "error": str(e)[:150]})
+                continue
+            # 浮盈先揣兜：南10%/北12% 保证金先落 1/4
+            if (margin and upl >= margin * plan["pocket_quarter_pct"]
+                    and not self.st["pocket_done"].get(inst)):
+                self.partial_close(inst, meta, sz, 0.25, "pocket_quarter", upl)
+                self.st["pocket_done"][inst] = True
+                continue
+            # 高点回落分批落袋（强趋势放宽、弱趋势早落；保护失败时收紧）
+            peak_min = max(plan["pocket_min_peak"], 10) if (mode == "strong"
+                         and meta["plan"] == "beitianmen") else plan["pocket_min_peak"]
+            lines = {"strong": (0.6, 0.4), "normal": (0.7, 0.5), "weak": (0.8, 0.6)}[mode]
+            if meta.get("protection_failed"):
+                lines = (0.85, 0.65)
+            stage = int(self.st["take_stage"].get(inst) or 0)
+            if peak >= peak_min and stage < 2 and upl <= peak * lines[stage]:
+                frac = 1 / 3 if stage == 0 else 0.5
+                if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
+                    self.st["take_stage"][inst] = stage + 1
+                continue
+            if peak >= peak_min and not self.st["breakeven_done"].get(inst):
+                self.try_breakeven(inst, meta)
+            # 北弱仓轮动：持有>=30m 浮盈<2%保证金且有更强未持信号
+            if meta["plan"] == "beitianmen":
+                try:
+                    age_min = (datetime.datetime.now() - datetime.datetime.fromisoformat(
+                        meta.get("opened_at") or now_iso())).total_seconds() / 60
+                except Exception:
+                    age_min = 0
+                if age_min >= 30 and margin and upl < margin * 0.02:
+                    held = set(self.st["positions"])
+                    stronger = False
+                    for coin in plan["coins"]:
+                        cand = coin + "-USDT-SWAP"
+                        if cand in held:
+                            continue
+                        try:
+                            if abs(self.signal(cand)["score"]) >= plan["strong_score"]:
+                                stronger = True; break
+                        except Exception:
+                            continue
+                    if stronger:
+                        try:
+                            self.close_position(inst, meta, "weak_rotate", sz)
+                            self.ledger.queue(inst, meta, est_pnl=upl)
+                            self.drop_tracking(inst); live_by.pop(inst, None)
+                        except Exception as e:
+                            self.errors.append({"inst": inst, "error": str(e)[:150]})
+
+    def partial_close(self, inst, meta, sz, frac, reason, upl):
+        spec = self.instrument(inst)
+        close_sz = round_step(sz * frac, float(spec["lotSz"]))
+        if close_sz <= 0 or close_sz >= sz:
+            return False
+        try:
+            self.close_position(inst, meta, reason, close_sz)
+        except OkxError as e:
+            if "51169" in str(e):
+                self.confirm_closed(inst, meta, "no_position_51169", upl)
+            return False
+        meta["sz"] = round(sz - close_sz, 8)
+        self.ledger.queue(inst, meta, est_pnl=round(upl * frac, 4))
+        self.log({"action": reason, "inst": inst, "close_sz": close_sz,
+                  "remaining_sz": meta["sz"], "upl": upl})
+        return True
+
+    def try_breakeven(self, inst, meta):
+        """保本止损：改 algo 止损到入场价；失败有替代保护（收紧落袋）并记录，不反复跳过。"""
+        self.st["breakeven_done"][inst] = True   # 只试一次，失败走替代保护
+        entry = float(meta.get("price") or 0)
+        if not entry:
+            return
+        old_sl = meta.get("sl")
+        meta["sl"] = entry * (1.0005 if meta["side"] == "long" else 0.9995)
+        if not self.place_algo_protection(inst, meta):
+            meta["sl"] = old_sl
+            self.log({"action": "breakeven_failed_fallback_tighten_pocket", "inst": inst})
+
+    def register_hard_cut(self, inst, meta):
+        plan = PLANS[meta["plan"]]
+        rec = self.st["hard_cut_history"].get(inst, {})
+        now = time.time()
+        streak = int(rec.get("streak", 0)) + 1 if now - float(rec.get("last_ts", 0)) <= 4 * 3600 else 1
+        self.st["hard_cut_history"][inst] = {
+            "streak": streak, "last_ts": now, "side": meta["side"],
+            "until": now + plan["hard_cut_cooldown_s"]}
+
+    # ---- 开仓决策 ----
+    def equity(self, plan_name, live_by):
+        plan = PLANS[plan_name]
+        realized_eq = plan["initial"] + self.st["realized"].get(plan_name, 0)
+        live_upl = 0.0
+        for inst, meta in self.st["positions"].items():
+            if meta["plan"] != plan_name:
+                continue
+            if inst in live_by:
+                live_upl += float(live_by[inst].get("upl") or 0)
+            # 接口漏报仓：浮盈待核实，不推算、不计入权益
+        eq_live = realized_eq + live_upl
+        return realized_eq, eq_live, eq_live
+
+    def open_new(self, live_by, deadline_ts):
+        hour = datetime.datetime.now().hour
+        for plan_name, plan in PLANS.items():
+            if time.time() > deadline_ts:
+                self.log({"action": "cycle_budget_skip_open", "plan": plan_name}); return
+            _, eq_live, eq_est = self.equity(plan_name, live_by)
+            if eq_est <= plan["fail_line"]:
+                self.log({"action": "fail_line_hit", "plan": plan_name, "equity_live": round(eq_live, 2)})
+                continue
+            if eq_est >= plan["target"]:
+                self.log({"action": "target_hit_stop_opening", "plan": plan_name})
+                continue
+            if DEADLINE is not None and datetime.datetime.now() >= DEADLINE:
+                self.log({"action": "deadline_stop_opening", "plan": plan_name}); continue
+            held = [i for i, m in self.st["positions"].items() if m["plan"] == plan_name]
+            slots = plan["max_positions"] - len(held)
+            if slots <= 0:
+                continue
+            used = sum(float(m.get("margin_est") or 0)
+                       for m in self.st["positions"].values() if m["plan"] == plan_name)
+            budget_total = (max(plan["budget_floor"], eq_est * plan["deploy_pct"])
+                            if eq_est > plan["initial"] else eq_est * plan["deploy_pct"])
+            budget_left = budget_total - used
+            if budget_left <= 0:
+                continue
+            power = plan_name == "nantianmen" and hour >= POWER_HOUR
+            min_score = POWER_MIN_SCORE if power else plan["min_score"]
+            cands = []
+            for coin in plan["coins"]:
+                inst = coin + "-USDT-SWAP"
+                if inst in self.st["positions"]:
+                    continue
+                if time.time() < self.st["cooldown_until"].get(inst, 0):
+                    continue
+                last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
+                if time.time() - last_open < SAME_COIN_COOLDOWN_S:
+                    continue
+                rec = self.st["hard_cut_history"].get(inst, {})
+                try:
+                    sig = self.signal(inst)
+                except Exception as e:
+                    self.errors.append({"inst": inst, "error": str(e)[:120]}); continue
+                if abs(sig["score"]) < min_score:
+                    continue
+                if plan_name == "beitianmen" and (sig["vol_quote_20h"] < 5_000_000
+                                                  or sig["atr_pct"] > 0.02):
+                    continue    # 北小币流动性过滤
+                if (time.time() < float(rec.get("until", 0))
+                        and rec.get("side") == sig["side"]):
+                    continue    # 硬砍同向冷却（反向可开）
+                sig = dict(sig); sig["size_factor"] = 1.0
+                if int(rec.get("streak", 0)) >= 2 and \
+                        time.time() - float(rec.get("last_ts", 0)) <= 4 * 3600:
+                    sig["size_factor"] *= 0.5     # 连砍减半
+                if (sig["side"] == "long") != (sig["trend_1h"] >= 0) and abs(sig["trend_1h"]) > 0.002:
+                    sig["size_factor"] *= 0.5     # 逆 1H 趋势减半
+                f = sig.get("funding", 0)
+                crowded = f if sig["side"] == "long" else -f
+                if crowded > 0.001:
+                    continue
+                if crowded > 0.0005:
+                    sig["size_factor"] *= 0.5     # 资金费拥挤
+                cands.append(sig)
+            cands.sort(key=lambda s: -abs(s["score"]))
+            # 北震荡市无强信号抬门槛
+            if plan_name == "beitianmen" and cands and \
+                    max(abs(c["score"]) for c in cands) < 0.006:
+                cands = [c for c in cands if abs(c["score"]) >= 0.0015]
+            chosen = cands[:slots]
+            if not chosen:
+                continue
+            weights = WEIGHTS[:len(chosen)]
+            by_side = {}
+            for s, w in zip(chosen, weights):
+                by_side[s["side"]] = by_side.get(s["side"], 0) + w
+            scales = same_dir_scales(by_side, plan["same_dir_cap"])
+            hist = [t for t in self.st["open_history"].get(plan_name, [])
+                    if time.time() - t < 3600]
+            self.st["open_history"][plan_name] = hist
+            for sig, w in zip(chosen, weights):
+                if time.time() > deadline_ts:
+                    return
+                if not quality_gate(plan, len(hist), sig["score"], hour):
+                    self.log({"action": "open_rate_cap_weak_skip", "plan": plan_name,
+                              "inst": sig["inst"], "opens_last_hour": len(hist)})
+                    continue
+                lev = plan["strong_leverage"] if abs(sig["score"]) >= plan["strong_score"] \
+                    else plan["leverage"]
+                margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
+                sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
+                margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
+                if margin <= 0:
+                    continue
+                try:
+                    if self.open_position(plan_name, sig, margin, lev):
+                        hist.append(time.time())
+                except Exception as e:
+                    self.st["cooldown_until"][sig["inst"]] = time.time() + 60
+                    self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
+                              "error": str(e)[:150]})
+
+    # ---- 快照 / 主循环 ----
+    def snapshot(self, live):
+        live_by = {p["instId"]: p for p in live}
+        plans = {}
+        for plan_name, plan in PLANS.items():
+            eq_real, eq_live, eq_est = self.equity(plan_name, live_by)
+            rows = []
+            for inst, meta in self.st["positions"].items():
+                if meta["plan"] != plan_name:
+                    continue
+                if inst in live_by:
+                    p = live_by[inst]
+                    rows.append({"inst": inst, "side": meta["side"], "source": "live",
+                                 "upl": float(p.get("upl") or 0),
+                                 "margin_est": float(p.get("margin") or meta.get("margin_est") or 0),
+                                 "avg_px": p.get("avgPx"), "mark_px": p.get("markPx"),
+                                 "tp": meta.get("tp"), "sl": meta.get("sl"),
+                                 "opened_at": meta.get("opened_at")})
+                else:
+                    rows.append({"inst": inst, "side": meta["side"], "source": "unverified",
+                                 "upl": None,
+                                 "missing_count": self.st["missing_count"].get(inst, 0),
+                                 "margin_est": meta.get("margin_est"),
+                                 "tp": meta.get("tp"), "sl": meta.get("sl"),
+                                 "opened_at": meta.get("opened_at")})
+            plans[plan_name] = {
+                "initial": plan["initial"], "fail_line": plan["fail_line"],
+                "target": plan["target"], "deadline": DEADLINE.isoformat() if DEADLINE else None,
+                "equity_realized": round(eq_real, 4),
+                "equity_live": round(eq_live, 4),
+                "equity_est": None,
+                "realized_cum": self.st["realized"].get(plan_name, 0),
+                "position_count": len(rows), "positions": rows}
+        snap = {"round": "M1", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
+                "simulated": True, "dry_run": self.cfg.dry_run,
+                "live_positions": len(live), "tracked_positions": len(self.st["positions"]),
+                "pending_realized": len(self.st["pending_realized"]), "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,
+                "plans": plans, "errors": self.errors[-10:],
+                "recent_actions": self.recent[-20:]}
+        atomic_write_json(self.snapshot_path, snap)
+        return snap
+
+    def cycle(self):
+        started = time.monotonic()
+        deadline_ts = time.time() + CYCLE_BUDGET_S
+        self.errors = []
+        live = []
+        try:
+            if not (self.cfg.dry_run and not self.cfg.keys_ok):
+                live = self.client.positions()
+            live_by = {p["instId"]: p for p in live}
+            if not self.cfg.dry_run:
+                self.adopt_orphans(live)
+                # 历史查询每轮合并一次（限频），给 pending 入账
+                if self.st["pending_realized"]:
+                    try:
+                        self.ledger.book_history(self.client.positions_history())
+                    except Exception as e:
+                        self.errors.append({"stage": "history", "error": str(e)[:150]})
+                self.reconcile_missing(live_by)
+                self.manage_positions(live_by)
+                if self.close_only:
+                    self.close_all(live_by)
+                elif not self.paused_open:
+                    self.open_new(live_by, deadline_ts)
+        except Exception as e:
+            self.errors.append({"stage": "cycle", "error": str(e)[:200]})
+            self.log({"action": "cycle_error", "error": str(e)[:200]})
+        finally:
+            # 快照每轮必写（含错误与心跳），状态原子写
+            try:
+                self.last_snapshot = self.snapshot(live)
+                self.bus.emit("snapshot", self.last_snapshot)
+                if self.errors: self.bus.emit("error", self.errors[-1])
+            except Exception as e:
+                print(json.dumps({"action": "snapshot_error", "error": str(e)[:200]}))
+            self.store.save(self.st)
+        return time.monotonic() - started
+
+    def maybe_update(self):
+        return self.updater.maybe_update()
+    def apply_update(self, payload, code, target=None):
+        return self.updater.apply_update(payload, code, target)
+    def close_all(self, live_by):
+        for inst, meta in list(self.st["positions"].items()):
+            p = live_by.get(inst)
+            if not p: continue
+            try:
+                self.close_position(inst, meta, "close_only_mode", abs(float(p["pos"])))
+                self.ledger.queue(inst, meta, est_pnl=float(p.get("upl") or 0))
+                self.drop_tracking(inst); live_by.pop(inst, None)
+            except OkxError as e:
+                if "51169" in str(e): self.confirm_closed(inst, meta, "no_position_51169")
+    def stop(self):
+        self._stop.set(); self.running=False
+    def run(self):
+        """引擎主循环（独立线程调用）；更新成功返回 True 供外层重启GUI+引擎。"""
+        self.running=True; self._stop.clear()
+        self.log({"action":"startup","version":VERSION,"simulated":True,"dry_run":self.cfg.dry_run,
+                  "keys_filled":self.cfg.keys_ok,
+                  "config_migrated_from":getattr(self.cfg,"migrated_from",None),
+                  "state_migrated_from":getattr(self.store,"migrated_from",None)})
+        while not self._stop.is_set():
+            if self.maybe_update():
+                self.running=False; return True
+            elapsed=self.cycle()
+            self._stop.wait(max(0.5, self.cfg.scan_seconds-min(elapsed,self.cfg.scan_seconds)))
+        self.running=False; return False

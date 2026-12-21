@@ -1,3 +1,4 @@
+# S3.12 漏报仓无入场价回填(15:04巡检:LINK 14:34开仓meta无price/entry/sz,S3.11估算与兜底平仓因_en=0静默跳过,missing34轮浮盈约+25未计入北权益且程序无法落袋/硬砍):缺失>=3轮先查fills-history按opened_at回填均价/张数,查不到用tp/sl中点估入场价并由notional推导张数(reduceOnly),快照估算同步放宽。仅模拟。
 # S3.11 漏报仓快照估算浮盈(14:54巡检:LINK/OP漏报快照浮盈记0权益少算约45):write_snapshot对live缺失仓用公开价+开仓价估算upl计入权益并标upl_estimated。仅模拟。
 # S3.9 对账/漏报兜底补全:缺失>=10轮keep_tracking分支同样公开价估算触硬砍平仓(S3.8只在<10轮,NEAR missing27没触发)。仅模拟。
 # S3.8 漏报仓兜底(14:24巡检主动发现NEAR漏报浮亏约-34程序无法硬砍):缺失>=3轮用公开价估算浮盈,触硬砍线直接平仓,不等接口恢复。仅模拟。
@@ -34,7 +35,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.11"
+VERSION = "S3.12"
 
 DEFAULTS = {
     "simulated": True,
@@ -396,6 +397,51 @@ def save_state(st):
 
 WEIGHTS = [0.26, 0.22, 0.20, 0.17, 0.15, 0.10]  # S2.4南6仓(前5不变北不受影响)  # 不等分配：信号越强分得越多
 
+
+def _entry_est(meta):
+    """S3.12: 入场价估计。优先真实price/entry;老仓meta缺失时用tp/sl中点近似(空间同口径)。"""
+    en = float(meta.get("price") or meta.get("entry") or 0)
+    if en:
+        return en
+    tp, sl = float(meta.get("tp") or 0), float(meta.get("sl") or 0)
+    return (tp + sl) / 2 if tp and sl else 0.0
+
+def _backfill_missing_meta(inst, meta):
+    """S3.12: 漏报仓meta无price/sz时查成交历史回填;10分钟内不重复查。查不到不写price(快照走_entry_est中点估算),但推导sz供兜底reduceOnly平仓。"""
+    if meta.get("price") and meta.get("sz"):
+        return
+    now = time.time()
+    if now - float(meta.get("backfill_tried_at") or 0) < 600:
+        return
+    meta["backfill_tried_at"] = now
+    try:
+        opened_ms = int(datetime.datetime.fromisoformat(meta.get("opened_at") or "").timestamp() * 1000)
+    except Exception:
+        opened_ms = int((now - 3600) * 1000)
+    try:
+        rows = http("GET", f"/api/v5/trade/fills-history?instType=SWAP&instId={inst}&begin={opened_ms-600000}&end={opened_ms+600000}&limit=100", private=True) or []
+        want_side = "sell" if meta.get("side") == "short" else "buy"
+        fills = [r for r in rows if r.get("side") == want_side and float(r.get("fillSz") or 0) > 0]
+        if fills:
+            tot = sum(float(r["fillSz"]) for r in fills)
+            avg = sum(float(r["fillPx"]) * float(r["fillSz"]) for r in fills) / tot
+            meta["price"] = avg; meta["entry"] = avg; meta["sz"] = tot
+            log({"action": "missing_meta_backfilled", "inst": inst, "entry": round(avg, 8), "sz": tot, "fills": len(fills)})
+            return
+    except Exception as e:
+        log({"action": "missing_meta_backfill_error", "inst": inst, "error": str(e)[:150]})
+    en = _entry_est(meta); notional = float(meta.get("notional") or 0)
+    if en and notional and not meta.get("sz"):
+        try:
+            spec = instrument(inst)
+            ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1); lot = float(spec["lotSz"])
+            sz = int(notional / (en * ct) / lot) * lot  # 向下取整,reduceOnly不超仓
+            if sz > 0:
+                meta["sz"] = round(sz, 8); meta["sz_estimated"] = True
+                log({"action": "missing_meta_sz_estimated", "inst": inst, "entry_est": round(en, 8), "sz": meta["sz"]})
+        except Exception as e:
+            log({"action": "missing_meta_sz_est_error", "inst": inst, "error": str(e)[:150]})
+
 def write_snapshot(st, live):
     live_by = {p["instId"]: p for p in live}
     plans = {}
@@ -406,10 +452,10 @@ def write_snapshot(st, live):
                 continue
             p = live_by.get(inst, {})
             upl = float(p.get("upl") or 0); _est = False
-            if not p and meta.get("price") and meta.get("notional"):
+            if not p and _entry_est(meta) and meta.get("notional"):
                 try:
                     _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
-                    _px = float(_t[0]["last"]); _en = float(meta["price"])
+                    _px = float(_t[0]["last"]); _en = _entry_est(meta)
                     upl = float(meta["notional"]) * (_px - _en) / _en * (1 if meta["side"] == "long" else -1); _est = True
                 except Exception:
                     pass
@@ -661,7 +707,8 @@ def scan_once():
                     _m = st["positions"][inst]
                     try:
                         _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
-                        _px = float(_t[0]["last"]); _en = float(_m.get("price") or _m.get("entry") or 0); _not = float(_m.get("notional") or 0)
+                        _backfill_missing_meta(inst, _m)
+                        _px = float(_t[0]["last"]); _en = _entry_est(_m); _not = float(_m.get("notional") or 0)
                         if _en and _not:
                             _dir = 1 if _m["side"] == "long" else -1
                             _upl = _not * (_px - _en) / _en * _dir
@@ -702,7 +749,8 @@ def scan_once():
                 _m = meta
                 try:
                     _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
-                    _px = float(_t[0]["last"]); _en = float(_m.get("price") or _m.get("entry") or 0); _not = float(_m.get("notional") or 0)
+                    _backfill_missing_meta(inst, _m)
+                    _px = float(_t[0]["last"]); _en = _entry_est(_m); _not = float(_m.get("notional") or 0)
                     if _en and _not:
                         _dir = 1 if _m["side"] == "long" else -1
                         _upl = _not * (_px - _en) / _en * _dir

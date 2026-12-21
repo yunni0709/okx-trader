@@ -1,5 +1,6 @@
 {
-  "version": "S3.11",
-  "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
-  "note": "漏报仓快照估算浮盈"
+  "version": "S3.12",
+  "notes": "S3.12 backfill missing-position meta (fills-history entry/sz, TP/SL midpoint estimate fallback) so snapshot upl estimate and fallback close work for LINK-type positions without price/sz. Demo only.",
+  "download_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
+  "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py"
 }

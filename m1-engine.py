@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.2"
+ENGINE_VERSION = "M2-2.3"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -151,6 +151,8 @@ class SafeLedger(Ledger):
                           "plan": item["plan"], "inst": item["inst"],
                           "realized_pnl": float(_h[0].get("realizedPnl") or 0) if _h else None,
                           "fee": round(abs(float(_h[0].get("fee") or 0)),4) if _h else None,
+                          "fee_source": "real" if _h else None,
+                          "fee_counted_elsewhere": True,
                           "amount_status": "已入账金额回传" if _h else "金额未回传"})
                 continue
             opened_ms = _iso_ms(item.get("opened_at"))
@@ -188,7 +190,7 @@ class SafeLedger(Ledger):
                 fund[plan] = round(fund.get(plan, 0) + float(h0.get("fundingFee") or 0), 4)
                 self.log({"action": "pending_realized_booked", "plan": plan,
                           "inst": item["inst"], "realized_pnl": pnl,
-                          "fee": round(abs(float(h0.get("fee") or 0)), 4),
+                          "fee": round(abs(float(h0.get("fee") or 0)), 4), "fee_source": "real",
                           "funding_fee": round(float(h0.get("fundingFee") or 0), 4),
                           "posId": h0.get("posId"), "match": "full_close_history"})
                 if pnl < 0:  # M2-2.2 pending亏损入账同样登记冷却,全路径一致
@@ -239,6 +241,22 @@ class EventBus:
             try: fn(kind, payload)
             except Exception: pass  # 订阅者(GUI)异常绝不堵引擎
 
+def leverage_tier(plan_name, sig):
+    """M2-2.3确信度分档杠杆(用户:有机会大杠杆没信心小杠杆)。
+    依据:多周期评分|score|(strong_score=0.006为强信号线)、ATR波动。
+    南10/20/35/50,北5/10/25/40;波动大降档。不变量在开仓处执行:
+    名义帽=max_margin*基准杠杆恒定,杠杆越高保证金越小。"""
+    score = abs(float(sig.get("score") or 0)); atr = float(sig.get("atr_pct") or 0)
+    tiers = [10,20,35,50] if plan_name=="nantianmen" else [5,10,25,40]
+    if score >= 0.01: idx, why = 3, "强信号score>=0.01"
+    elif score >= 0.006: idx, why = 2, "中强score>=0.006"
+    elif score >= 0.0025: idx, why = 1, "中等score>=0.0025"
+    else: idx, why = 0, "弱信号score<0.0025"
+    if atr > 0.02: idx = max(0, idx-2); why += ";ATR>2%降两档"
+    elif atr > 0.012: idx = max(0, idx-1); why += ";ATR>1.2%降一档"
+    return tiers[idx], f"{why};atr={atr:.4f}"
+
+
 class Engine:
     def __init__(self, cfg, client, state_path=None, snapshot_path=None, log_path=None, bus=None):
         self.cfg, self.client = cfg, client
@@ -247,12 +265,17 @@ class Engine:
         self.snapshot_path = snapshot_path or os.path.join(HERE, "snapshot_app.json")
         self.log_path = log_path or os.path.join(HERE, "trades_app.jsonl")
         self.st = self.store.load()
-        # 存量旧冷却钳到最多2分钟：防叠仓靠开仓前查实际持仓，不靠长时间冷却卡死币池
-        _cap = time.time() + 30
-        for _inst, _until in list((self.st.get("cooldown_until") or {}).items()):
+        # M2-2.3 旧版每次重启把全部冷却钳到30秒,输家冷却(南10m/北30m/拉黑4h)
+        # 更新重启即失效(NEAR第三次重开/ASTS硬砍8分钟重开)。删除钳制;
+        # 并从hard_cut_history.until补登记迁移,2.2前亏损冷却重启后仍生效。
+        for _inst, _rec in list((self.st.get("hard_cut_history") or {}).items()):
             try:
-                if float(_until) > _cap:
-                    self.st["cooldown_until"][_inst] = _cap
+                _until = float((_rec or {}).get("until") or 0)
+                if _until > time.time():
+                    _cd = 14400 if int((_rec or {}).get("streak",0))>=2 else 0
+                    _target = max(_until, float((_rec or {}).get("last_ts") or 0)+_cd) if _cd else _until
+                    self.st.setdefault("cooldown_until",{})[_inst] = max(
+                        float(self.st["cooldown_until"].get(_inst,0)), _target)
             except (TypeError, ValueError):
                 pass
         self.recent, self.errors = [], []
@@ -271,8 +294,12 @@ class Engine:
     def log(self, obj):
         # 每笔真实手续费同步进累计（入账行已单独计，防重复）
         try:
-            if obj.get("fee") and obj.get("plan") and obj.get("action") != "pending_realized_booked" and obj.get("fee_source") != "estimated":
-                fees = self.st.setdefault("fees", {})
+            # M2-2.3费用幂等:入账行费用已由入账代码计入(missing/pending booked),
+            # pocket行与close行同一笔费用只计close行;estimated单列不入真实累计。
+            _booked = obj.get("action") in ("pending_realized_booked","missing_position_history_booked")
+            if obj.get("fee") and obj.get("plan") and not _booked and not obj.get("fee_counted_elsewhere"):
+                _key = "fees_est" if obj.get("fee_source") == "estimated" else "fees"
+                fees = self.st.setdefault(_key, {})
                 fees[obj["plan"]] = round(fees.get(obj["plan"], 0) + abs(float(obj["fee"])), 4)
         except Exception:
             pass
@@ -523,11 +550,15 @@ class Engine:
                 self.st["counted_pos_ids"] = list(counted)[-500:]
                 self.log({"action": "missing_position_history_booked", "inst": inst,
                           "plan": plan, "realized_pnl": pnl, "posId": pos_id,
-                          "fee": round(abs(float(h0.get("fee") or 0)), 4),
+                          "fee": round(abs(float(h0.get("fee") or 0)), 4), "fee_source": "real",
                           "funding_fee": round(float(h0.get("fundingFee") or 0), 4)})
             else:
                 self.log({"action": "missing_position_history_already_counted_drop_tracking",
-                          "inst": inst, "plan": meta["plan"], "posId": pos_id})
+                          "inst": inst, "plan": meta["plan"], "posId": pos_id,
+                          "realized_pnl": float(h0.get("realizedPnl") or 0),
+                          "fee": round(abs(float(h0.get("fee") or 0)),4),
+                          "fee_source": "real", "fee_counted_elsewhere": True,
+                          "amount_status": "已入账金额回传"})
             # M2-2.2 亏损入账登记输家冷却/连亏拉黑,禁止巨亏71秒同币同向重开(NEAR)
             _pnl = float(h0.get("realizedPnl") or 0)
             if _pnl < 0:
@@ -691,7 +722,7 @@ class Engine:
         meta = {"plan": plan_name, "side": side, "price": price, "entry": price,
                 "sz": round(sz, 8), "margin_est": round(sz * price * ct / leverage, 2),
                 "notional": round(sz * price * ct, 2), "leverage": leverage,
-                "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5)}
+                "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5), "leverage_tier_why": sig.get("leverage_tier_why")}
         # 名义价值校验:实际名义须≈保证金x杠杆,偏离>25%或超单仓上限1.05倍拒单
         if (abs(meta["notional"]-margin*leverage) > margin*leverage*0.25
                 or meta["margin_est"] > plan["max_margin"]*1.05):
@@ -754,7 +785,8 @@ class Engine:
         self._record_open(plan_name, inst)
         _fee,_src=self._fee_with_source(inst, meta["margin_est"], leverage)
         self.log({"action": "open", "plan": plan_name, "inst": inst, "side": side,
-                  "margin_est": meta["margin_est"], "leverage": leverage, "tp": tp, "sl": sl,
+                  "margin_est": meta["margin_est"], "leverage": leverage,
+                  "leverage_tier_why": sig.get("leverage_tier_why"), "tp": tp, "sl": sl,
                   "fee": _fee, "fee_source": _src})
         return True
 
@@ -771,10 +803,12 @@ class Engine:
                 "GET", f"/api/v5/trade/fills?instType=SWAP&instId={inst}&limit=5",
                 private=True)
             now_ms = time.time() * 1000
-            fees = [float(r.get("fee") or 0) for r in rows
+            # M2-2.3只取最近一笔成交费:旧版sum近120秒全部成交,
+            # 开仓费+平仓费/落袋费混算致双记(DOT落袋费吃76%浮盈)
+            fees = [(float(r.get("ts") or 0), float(r.get("fee") or 0)) for r in rows
                     if now_ms - float(r.get("ts") or 0) < 120000]
             if fees:
-                return round(sum(fees), 6), "real"
+                return round(max(fees)[1], 6), "real"
         except Exception:
             pass
         if margin and leverage:
@@ -806,6 +840,7 @@ class Engine:
         _fee,_src=self._fee_with_source(inst, meta.get("margin_est"), meta.get("leverage"))
         self.log({"action": "close", "inst": inst, "plan": meta["plan"], "reason": reason,
                   "sz": sz, "fee": _fee, "fee_source": _src})
+        return (_fee, _src)
 
     # ---- 持仓管理：硬砍/落袋/加仓/轮动 ----
     def manage_positions(self, live_by):
@@ -992,12 +1027,12 @@ class Engine:
         if close_sz <= 0 or close_sz >= sz:
             return False
         try:
-            self.close_position(inst, meta, reason, close_sz)
+            _close_fee = self.close_position(inst, meta, reason, close_sz)
         except OkxError as e:
             if "51169" in str(e):
                 self.confirm_closed(inst, meta, "no_position_51169", upl)
             return False
-        _pfee,_psrc=self._fee_with_source(inst, meta.get("margin_est"), meta.get("leverage"))
+        _pfee,_psrc=_close_fee if _close_fee else (None,"estimated")
         meta["sz"] = round(sz - close_sz, 8)
         _ratio = meta["sz"] / sz if sz else 1
         meta["notional"] = round(float(meta.get("notional") or 0) * _ratio, 2)
@@ -1006,7 +1041,7 @@ class Engine:
         # M1-1.1：部分落袋不排 pending（旧逻辑错配历史入账）；全平后一次入账
         self.log({"action": reason, "inst": inst, "plan": meta["plan"],
                   "close_sz": close_sz, "remaining_sz": meta["sz"], "upl": upl,
-                  "fee": _pfee, "fee_source": _psrc,
+                  "fee": _pfee, "fee_source": _psrc, "fee_counted_elsewhere": True,
                   "realized_deferred_to_full_close": True})
         return True
 
@@ -1273,14 +1308,18 @@ class Engine:
                           "inst": sig["inst"], "opens_last_hour": len(hist),
                           "cap": plan["open_cap_hour"]})
                 continue
-            lev = plan["strong_leverage"] if abs(sig["score"]) >= plan["strong_score"] \
-                else plan["leverage"]
+            lev, lev_why = leverage_tier(plan_name, sig)
+            sig = dict(sig); sig["leverage_tier_why"] = lev_why
             margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
             sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
             margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
             # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
             margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12))
             margin = min(margin, plan["max_margin"])
+            # M2-2.3风险预算恒定:名义帽=max_margin*基准杠杆(南1400/北3000),
+            # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大
+            _notional_cap = plan["max_margin"] * plan["leverage"]
+            margin = min(margin, _notional_cap / lev)
             min_margin = 20 if plan_name == "beitianmen" else 5
             if margin < min_margin:
                 self.log({"action": "open_skip_margin_too_small", "plan": plan_name,
@@ -1314,6 +1353,8 @@ class Engine:
                                  "margin_est": float(p.get("margin") or meta.get("margin_est") or 0),
                                  "avg_px": p.get("avgPx"), "mark_px": p.get("markPx"),
                                  "tp": meta.get("tp"), "sl": meta.get("sl"),
+                                 "leverage": meta.get("leverage"),
+                                 "leverage_tier_why": meta.get("leverage_tier_why"),
                                  "opened_at": meta.get("opened_at")})
                 else:
                     rows.append({"inst": inst, "side": meta["side"], "source": "unverified",
@@ -1321,6 +1362,8 @@ class Engine:
                                  "missing_count": self.st["missing_count"].get(inst, 0),
                                  "margin_est": meta.get("margin_est"),
                                  "tp": meta.get("tp"), "sl": meta.get("sl"),
+                                 "leverage": meta.get("leverage"),
+                                 "leverage_tier_why": meta.get("leverage_tier_why"),
                                  "opened_at": meta.get("opened_at")})
             plans[plan_name] = {
                 "initial": plan["initial"], "fail_line": plan["fail_line"],
@@ -1330,6 +1373,9 @@ class Engine:
                 "equity_est": None,
                 "realized_cum": self.st["realized"].get(plan_name, 0),
                 "fees_cum": (self.st.get("fees") or {}).get(plan_name, 0),
+                "fees_real_cum": (self.st.get("fees") or {}).get(plan_name, 0),
+                "fees_estimated_cum": (self.st.get("fees_est") or {}).get(plan_name, 0),
+                "opens_last_hour": len([t for t in self.st.get("open_history",{}).get(plan_name,[]) if time.time()-t<3600]),
                 "funding_cum": (self.st.get("funding") or {}).get(plan_name, 0),
                 "position_count": len(rows), "positions": rows}
         snap = {"round": "M2", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),

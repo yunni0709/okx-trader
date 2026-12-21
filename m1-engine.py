@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.20"
+ENGINE_VERSION = "M1-1.21"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -174,6 +174,16 @@ class SafeLedger(Ledger):
                 self.st["pending_realized"].remove(item); booked += 1
             else:
                 item["attempts"] = int(item.get("attempts") or 0) + 1
+                # 同币历史行全部已入账且卡100轮以上：这是无posId的重复pending，
+                # 真盈亏已在账上，丢弃防永久积压（不估算、不重复入账）。
+                same = [h for h in hist_rows if h.get("instId") == item["inst"]]
+                if (item["attempts"] >= 100 and same and all(
+                        str(h.get("posId") or "") in counted for h in same)):
+                    self.st["pending_realized"].remove(item)
+                    self.log({"action": "pending_duplicate_all_counted_drop",
+                              "plan": item.get("plan"), "inst": item["inst"],
+                              "attempts": item["attempts"]})
+                    continue
                 if item["attempts"] >= 20 and not item.get("unreconciled_alerted"):
                     item["unreconciled_alerted"] = True
                     self.log({"action": "pending_realized_unreconciled_keep_waiting",

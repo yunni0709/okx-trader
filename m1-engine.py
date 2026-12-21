@@ -1,7 +1,9 @@
 """事件驱动交易引擎：周期硬上限、三源交叉、51169清幻影仓、开仓fail-closed、幂等clOrdId。
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
-from . import VERSION
+from . import VERSION as _PACKAGE_VERSION
+ENGINE_VERSION = "M1-1.1"
+VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
     ema, round_step, fmt, cl_ord_id, estimate_upl, rebuild_tp_sl, quality_gate,
@@ -9,7 +11,99 @@ from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFI
 from .okx_client import OkxError, MarketCache
 from .config_migrate import HERE, StateStore, atomic_write_json, now_iso
 from .ledger import Ledger
+from . import updater as _updater_module
 from .updater import Updater
+_updater_module.VERSION = ENGINE_VERSION  # 防更新后仍与旧包版本比对、每分钟重复重启
+
+def _iso_ms(value):
+    try:
+        return int(datetime.datetime.fromisoformat(value or "").timestamp() * 1000)
+    except Exception:
+        return 0
+
+def _full_close_evidence(row, need_sz=None):
+    """True=全平证据，False=明确部分平仓，None=字段不足无法判断。"""
+    try:
+        close_total = float(row.get("closeTotalPos") or 0)
+        open_max = float(row.get("openMaxPos") or 0)
+    except Exception:
+        return None
+    if close_total and open_max:
+        return close_total >= open_max * 0.99
+    if close_total and need_sz:
+        return close_total >= float(need_sz) * 0.99
+    return None
+
+class SafeLedger(Ledger):
+    """M1-1.1 账本修复：部分落袋不单独入账；pending 只匹配全平历史。
+
+    2026-12-21 实测旧逻辑按币种取最新历史行，部分落袋后错配入账
+    （ARB 浮盈+4.26 却入账-11.57、AVAX 浮盈+4.43 却入账-0.51）。
+    全平后以交易所 realizedPnl 一次入账，posId 去重，绝不估算。
+    """
+    def queue(self, inst, meta, est_pnl=None, reason="", close_sz=None, partial=False):
+        self.st["pending_realized"].append(
+            {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
+             "queued_at": now_iso(), "est_pnl": est_pnl, "attempts": 0,
+             "pos_id": meta.get("pos_id"), "reason": reason,
+             "close_sz": close_sz, "partial": bool(partial)})
+
+    def book_history(self, hist_rows, tracked_insts=None):
+        tracked = set(tracked_insts or [])
+        counted = set(self.st["counted_pos_ids"])
+        booked = 0
+        for item in list(self.st["pending_realized"]):
+            if item.get("partial"):
+                self.st["pending_realized"].remove(item)
+                self.log({"action": "partial_pending_dropped_book_on_full_close",
+                          "plan": item.get("plan"), "inst": item.get("inst")})
+                continue
+            if item["inst"] in tracked and not item.get("pos_id"):
+                # 仓还在跟踪中（多为旧版部分落袋 pending）：禁止消费历史行，
+                # 等全平/跟踪清除后再按最早全平历史入账，防错配与重复记账。
+                if not item.get("held_alerted"):
+                    item["held_alerted"] = True
+                    self.log({"action": "pending_held_position_still_tracked",
+                              "plan": item.get("plan"), "inst": item.get("inst")})
+                continue
+            opened_ms = _iso_ms(item.get("opened_at"))
+            queued_ms = _iso_ms(item.get("queued_at"))
+            cand = []
+            for h in hist_rows:
+                if h.get("instId") != item["inst"]:
+                    continue
+                if str(h.get("posId") or "") in counted:
+                    continue
+                if item.get("pos_id") and str(h.get("posId") or "") != str(item["pos_id"]):
+                    continue
+                u_time = int(h.get("uTime") or 0)
+                if u_time <= opened_ms:
+                    continue
+                if queued_ms and u_time < queued_ms - 120000:
+                    continue
+                if _full_close_evidence(h, item.get("close_sz")) is False:
+                    continue
+                cand.append(h)
+            if cand:
+                h0 = min(cand, key=lambda h: int(h.get("uTime") or 0))
+                if h0.get("posId"):
+                    counted.add(str(h0["posId"]))
+                    self.st["counted_pos_ids"] = list(counted)[-500:]
+                pnl = float(h0.get("realizedPnl") or 0)
+                plan = item["plan"]
+                self.st["realized"][plan] = round(self.st["realized"].get(plan, 0) + pnl, 4)
+                self.log({"action": "pending_realized_booked", "plan": plan,
+                          "inst": item["inst"], "realized_pnl": pnl,
+                          "posId": h0.get("posId"), "match": "full_close_history"})
+                self.st["pending_realized"].remove(item); booked += 1
+            else:
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+                if item["attempts"] >= 20 and not item.get("unreconciled_alerted"):
+                    item["unreconciled_alerted"] = True
+                    self.log({"action": "pending_realized_unreconciled_keep_waiting",
+                              "plan": item["plan"], "inst": item["inst"],
+                              "attempts": item["attempts"]})
+        return booked
 
 class EventBus:
     def __init__(self): self._subs=[]
@@ -28,7 +122,7 @@ class Engine:
         self.log_path = log_path or os.path.join(HERE, "trades_app.jsonl")
         self.st = self.store.load()
         self.recent, self.errors = [], []
-        self.ledger = Ledger(self.st, self.log)
+        self.ledger = SafeLedger(self.st, self.log)
         self.market = MarketCache(client)
         self._sig_cache, self._inst_cache = {}, {}
         self.paused_open = False      # GUI: 暂停开仓
@@ -107,7 +201,8 @@ class Engine:
                 "margin_est": float(p.get("margin") or 0),
                 "notional": float(p.get("notionalUsd") or 0),
                 "leverage": int(float(p.get("lever") or PLANS[plan]["leverage"])),
-                "tp": 0, "sl": 0, "opened_at": now_iso(), "adopted": True}
+                "tp": 0, "sl": 0, "opened_at": now_iso(), "adopted": True,
+                "pos_id": p.get("posId")}
             self.log({"action": "orphan_adopted", "inst": inst, "plan": plan, "side": side})
             self.ensure_protection(inst)   # 残仓 tp/sl 为空必须补保护
 
@@ -119,6 +214,8 @@ class Engine:
                 self.st["missing_count"].pop(inst, None)
                 meta.pop("fallback_no_position", None)
                 lp = live_by[inst]
+                if lp.get("posId"):
+                    meta["pos_id"] = lp["posId"]
                 if not meta.get("price") and lp.get("avgPx"):
                     meta["price"] = meta["entry"] = float(lp["avgPx"])
                 if not meta.get("sz") and lp.get("pos"):
@@ -149,13 +246,55 @@ class Engine:
                             self.confirm_closed(inst, meta, "no_position_51169", est)
                         else:
                             self.errors.append({"inst": inst, "error": str(e)[:150]})
-                else:
+                elif mc[inst] == MISSING_CONFIRM_ROUNDS or mc[inst] % 10 == 0:
+                    # 节流：漏报日志每10轮一条，避免刷爆最近动作/交易明细
                     self.log({"action": "position_missing_keep_tracking", "inst": inst,
                               "missing_count": mc[inst], "source": "unverified"})
 
+    def reconcile_missing_history(self, hist_rows, live_by):
+        """漏报仓若交易所已有全平历史，确认平仓并入账/清跟踪（防幻影仓占位）。
+
+        只认全平证据（closeTotalPos>=openMaxPos 的99%）；部分落袋历史不误清。
+        已入账的 posId 只清跟踪、不重复记账。
+        """
+        counted = set(self.st["counted_pos_ids"])
+        for inst, meta in list(self.st["positions"].items()):
+            if inst in live_by:
+                continue
+            if int(self.st["missing_count"].get(inst, 0)) < MISSING_CONFIRM_ROUNDS:
+                continue
+            opened_ms = _iso_ms(meta.get("opened_at"))
+            rows = []
+            for h in hist_rows:
+                if h.get("instId") != inst or int(h.get("uTime") or 0) <= opened_ms:
+                    continue
+                if meta.get("pos_id") and str(h.get("posId") or "") != str(meta["pos_id"]):
+                    continue
+                if _full_close_evidence(h, meta.get("sz")) is not True:
+                    continue
+                rows.append(h)
+            if not rows:
+                continue
+            h0 = min(rows, key=lambda h: int(h.get("uTime") or 0))
+            pos_id = str(h0.get("posId") or "")
+            if pos_id and pos_id not in counted:
+                pnl = float(h0.get("realizedPnl") or 0)
+                plan = meta["plan"]
+                self.st["realized"][plan] = round(self.st["realized"].get(plan, 0) + pnl, 4)
+                counted.add(pos_id)
+                self.st["counted_pos_ids"] = list(counted)[-500:]
+                self.log({"action": "missing_position_history_booked", "inst": inst,
+                          "plan": plan, "realized_pnl": pnl, "posId": pos_id})
+            else:
+                self.log({"action": "missing_position_history_already_counted_drop_tracking",
+                          "inst": inst, "plan": meta["plan"], "posId": pos_id})
+            self.st["cooldown_until"][inst] = time.time() + 600
+            self.drop_tracking(inst)
+
     def confirm_closed(self, inst, meta, reason, est_pnl=None):
         # M1真实数据口径：不推算盈亏，只排队等交易所平仓历史入账
-        self.ledger.queue(inst, meta, est_pnl=None)
+        self.ledger.queue(inst, meta, est_pnl=None, reason=reason,
+                          close_sz=float(meta.get("sz") or 0) or None)
         self.log({"action": "position_confirmed_closed", "inst": inst,
                   "plan": meta["plan"], "reason": reason})
         self.st["cooldown_until"][inst] = time.time() + 600
@@ -324,6 +463,23 @@ class Engine:
             plan = PLANS[meta["plan"]]
             upl = float(p.get("upl") or 0)
             margin = float(p.get("margin") or meta.get("margin_est") or 0)
+            if p.get("posId"):
+                meta["pos_id"] = p["posId"]
+            if 0 < margin < 1.0:
+                # 粉尘仓（如 INJ 保证金0.057）占仓位无贡献，清掉释放槽位
+                try:
+                    self.close_position(inst, meta, "dust_cleanup", abs(float(p["pos"])))
+                except OkxError as e:
+                    if "51169" in str(e):
+                        self.confirm_closed(inst, meta, "no_position_51169", upl)
+                    continue
+                self.ledger.queue(inst, meta, est_pnl=upl, reason="dust_cleanup",
+                                  close_sz=abs(float(p["pos"])))
+                self.log({"action": "dust_position_closed", "inst": inst,
+                          "plan": meta["plan"], "margin": margin, "upl": upl})
+                self.drop_tracking(inst)
+                live_by.pop(inst, None)
+                continue
             line = min(plan["hard_cut_usdt"], margin * plan["hard_cut_pct"]) if margin else plan["hard_cut_usdt"]
             if upl <= -line:
                 try:
@@ -371,7 +527,7 @@ class Engine:
                 mom = 0.0
             mode = "strong" if mom >= 0.0015 else "weak" if mom <= 0.0003 else "normal"
             # 强势加仓：浮盈>10%保证金+强趋势，加 50% 一次，不加亏损仓
-            if (margin and upl > margin * 0.10 and mode == "strong"
+            if (margin >= 5 and upl > margin * 0.10 and mode == "strong"
                     and not self.st["add_done"].get(inst)
                     and margin * 1.5 <= plan["add_cap"]):
                 add_margin = margin * 0.5
@@ -452,9 +608,10 @@ class Engine:
                 self.confirm_closed(inst, meta, "no_position_51169", upl)
             return False
         meta["sz"] = round(sz - close_sz, 8)
-        self.ledger.queue(inst, meta, est_pnl=round(upl * frac, 4))
+        # M1-1.1：部分落袋不排 pending（旧逻辑错配历史入账）；全平后一次入账
         self.log({"action": reason, "inst": inst, "close_sz": close_sz,
-                  "remaining_sz": meta["sz"], "upl": upl})
+                  "remaining_sz": meta["sz"], "upl": upl,
+                  "realized_deferred_to_full_close": True})
         return True
 
     def try_breakeven(self, inst, meta):
@@ -583,7 +740,11 @@ class Engine:
                 margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
                 sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
                 margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
-                if margin <= 0:
+                min_margin = 20 if plan_name == "beitianmen" else 5
+                if margin < min_margin:
+                    self.log({"action": "open_skip_margin_too_small", "plan": plan_name,
+                              "inst": sig["inst"], "margin": round(margin, 4),
+                              "min_margin": min_margin})
                     continue
                 try:
                     if self.open_position(plan_name, sig, margin, lev):
@@ -646,10 +807,16 @@ class Engine:
             live_by = {p["instId"]: p for p in live}
             if not self.cfg.dry_run:
                 self.adopt_orphans(live)
-                # 历史查询每轮合并一次（限频），给 pending 入账
-                if self.st["pending_realized"]:
+                # 历史查询每轮合并一次：pending 入账 + 漏报仓全平证据核对
+                need_history = bool(self.st["pending_realized"]) or any(
+                    int(v or 0) >= MISSING_CONFIRM_ROUNDS
+                    for v in self.st["missing_count"].values())
+                if need_history:
                     try:
-                        self.ledger.book_history(self.client.positions_history())
+                        hist_rows = self.client.positions_history()
+                        self.ledger.book_history(
+                            hist_rows, tracked_insts=set(self.st["positions"]))
+                        self.reconcile_missing_history(hist_rows, live_by)
                     except Exception as e:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
                 self.reconcile_missing(live_by)
@@ -675,6 +842,13 @@ class Engine:
     def maybe_update(self):
         return self.updater.maybe_update()
     def apply_update(self, payload, code, target=None):
+        version = str((payload or {}).get("version") or "")
+        if version.startswith("M1-"):
+            marker = f'ENGINE_VERSION = "{version}"'.encode()
+            if marker not in (code or b""):
+                self.log({"action": "update_version_mismatch_rollback",
+                          "payload_version": version})
+                return False
         return self.updater.apply_update(payload, code, target)
     def close_all(self, live_by):
         for inst, meta in list(self.st["positions"].items()):

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.7"
+ENGINE_VERSION = "M1-1.8"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -38,7 +38,7 @@ PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
 # 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
-# 北仓候选=全市场560永续每15分钟扫一遍：成交额>3000万、价差<8bp、
+# 北仓候选=全市场560永续每轮扫盘（tickers缓存8秒，排名本地算）：成交额>3000万、价差<8bp、
 # 24h波动1.5%~25%（>25%妖币不碰）、剔南池与股票/杠杆代币，取前14。
 # 南仓机会槽：扫盘前3且|24h|>=4%的强趋势币可进南候选；南满仓时若
 # 最弱仓浮亏且持有>20分钟、机会信号强，轮动最弱仓腾位（同币同账户
@@ -218,7 +218,7 @@ class Engine:
         return self.market.tickers()
     def scan_universe(self):
         at, rows = self._scan_cache
-        if rows and time.time() - at < 900:
+        if rows and time.time() - at < 8:
             return rows
         try:
             rows = rank_universe(self.tickers(),
@@ -227,8 +227,10 @@ class Engine:
             self.errors.append({"stage": "scan", "error": str(e)[:120]})
             return rows
         if rows:
+            changed = [r["coin"] for r in rows[:8]] != [r["coin"] for r in self._scan_cache[1][:8]]
             self._scan_cache = (time.time(), rows)
-            self.log({"action": "market_scan", "top": [r["coin"] for r in rows[:8]]})
+            if changed:
+                self.log({"action": "market_scan", "top": [r["coin"] for r in rows[:8]]})
         return rows
     def mark_px(self, inst):
         return self.market.mark_px(inst)

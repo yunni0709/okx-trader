@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.16"
+ENGINE_VERSION = "M2-2.17"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,21 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.17 abort平不掉/孤儿循环/pending重复/开仓破顶(05:04巡检:
+# 南BCH落袋后余42.4,abort以原始全量56.5平仓4轮平不掉,孤儿收养
+# 重置opened_at反复落袋+abort,pending积8笔BCH占7 est+8.475重复;
+# 南opens9>eff_cap8 refill击穿硬顶)。根源类:①OKX下单顶层code=0
+# 但data[].sCode非0=拒单,client只查顶层,引擎把拒单当成功清跟踪
+# 排pending,仓还在->孤儿收养->再落袋/abort循环,无拒单记录即此因;
+# ②平仓量不钳live余量,sz>余量被拒;③pending互斥键含opened_at,
+# 孤儿收养重置opened_at即绕过同仓互斥;④refill额度cap+4击穿
+# fee tier硬顶。不变量:下单恒查sCode非0抛OkxError(开/平/加/algo
+# 全路径),平仓量恒<=单币复查live余量且reduceOnly,查无仓抛51169
+# 不假装平掉;同币全平pending恒<=1笔(不看opened_at),存量重复
+# 启动去重只留最早一笔+吸收落袋pending;拉黑/有全平pending的孤儿
+# 隔离收养(保原opened_at,只硬砍/abort重试,不落袋不加仓);abort
+# 平仓失败保留跟踪+60s后重试+日志,绝不清跟踪排pending;开仓次数
+# 恒<=open_cap_effective,refill不再豁免硬顶。
 # M2-2.16名义帽事前硬闸/偏离pending幂等(04:54巡检:南BCH空50x
 # 保证金19.58 sz56.5名义978.92,04:51落袋1/4 meta缩放至42.4/734.62,
 # 04:52 live仍56.5/978.65被偏离熔断全平+拉黑,双pending)。根源类:
@@ -463,6 +478,27 @@ def _register_rotate_cooldown(st, inst, plan, side=None,
     cds[inst] = max(float(cds.get(inst, 0)), until)
     return cds[inst]
 
+def dedupe_pending_realized(st):
+    """存量pending去重(BCH 7笔):同币全平pending只留最早一笔,
+    其余全平重复+该币落袋pending吸收丢弃。开仓候选本就被pending
+    拦截,同币不可能有两笔合法全平待对账;多笔必是opened_at被
+    孤儿收养重置绕过互斥的重复。返回丢弃行列表供日志审计,不改账。"""
+    pend = st.get("pending_realized") or []
+    keep, dropped, seen_full = [], [], set()
+    for q in pend:
+        if not q.get("partial"):
+            if q.get("inst") in seen_full:
+                dropped.append(q); continue
+            seen_full.add(q.get("inst"))
+        keep.append(q)
+    final = []
+    for q in keep:
+        if q.get("partial") and q.get("inst") in seen_full:
+            dropped.append(q); continue
+        final.append(q)
+    st["pending_realized"] = final
+    return dropped
+
 class SafeLedger(Ledger):
     """账本修复：全平 pending 只匹配全平历史；落袋即时入账(M2-2.3)。
 
@@ -480,7 +516,6 @@ class SafeLedger(Ledger):
             # M2-2.16:同仓已有全平pending时落袋pending不再排队——
             # 全平history总额含落袋,另排=双pending双记风险。
             if any(not q.get("partial") and q.get("inst") == inst
-                   and q.get("opened_at") == meta.get("opened_at")
                    for q in self.st["pending_realized"]):
                 self.log({"action": "pocket_pending_absorbed_by_full_pending",
                           "plan": meta.get("plan"), "inst": inst,
@@ -493,14 +528,13 @@ class SafeLedger(Ledger):
                    for q in self.st["pending_realized"]):
                 return False
         elif any(not q.get("partial") and q.get("inst") == inst
-                 and q.get("opened_at") == meta.get("opened_at")
-                 for q in self.st["pending_realized"]):
+                 for q in self.st["pending_realized"]):  # M2-2.17同币恒一笔,不看opened_at(孤儿重置绕过)
             return False  # 同一仓只排一次全平 pending，防积压重复对账
         else:
             # M2-2.16全平pending排队即吸收未入账落袋pending(BCH双
             # pending):history总额含落袋,只入账一次;已入账落袋由
             # pocket_booked扣减,不受影响。
-            self.drop_pocket_pendings(inst, meta.get("opened_at"))
+            self.drop_pocket_pendings(inst)
         self.st["pending_realized"].append(
             {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
              "margin_est": meta.get("margin_est"), "notional": meta.get("notional"),
@@ -817,10 +851,9 @@ def refill_allowed(plan_name, hist_len, cap, positions_count, refill_hist, score
     远低于36次/时旧bug),补仓每小时最多4次且仍计入open_history;
     同币冷却/4h上限不变;补仓杠杆封顶+保证金打折,风险<正常仓。"""
     now=now or time.time()
-    if hist_len < cap:
-        return False  # 未触顶走正常通道,不消耗额度
-    if hist_len >= cap + 4:
-        return False  # 总尝试硬顶,额度不能无限续
+    if hist_len >= cap:
+        return False  # M2-2.17硬顶恒成立:refill不再cap+4豁免(南9>8破顶,fee9.64%未止血)
+    return False  # 未触顶走正常通道,不消耗额度
     terms = refill_terms(plan_name, positions_count)
     if terms is None:
         return False
@@ -1029,6 +1062,12 @@ class Engine:
         self.recent = restore_recent_actions(self.log_path)
         self.errors = []
         self.ledger = SafeLedger(self.st, self.log)
+        for _dq in dedupe_pending_realized(self.st):  # M2-2.17存量BCH类重复pending启动去重
+            self.log({"action": "pending_duplicate_deduped_startup",
+                      "plan": _dq.get("plan"), "inst": _dq.get("inst"),
+                      "reason": _dq.get("reason"), "partial": bool(_dq.get("partial")),
+                      "est_pnl": _dq.get("est_pnl"), "realized_pnl": None,
+                      "amount_status": "重复pending已去重,保留最早一笔对账"})
         self.market = MarketCache(client)
         self._sig_cache, self._inst_cache = {}, {}
         self._scan_cache = (0, [])
@@ -1303,7 +1342,10 @@ class Engine:
             if inst in self.st["positions"]:
                 continue  # M2-2.11:已跟踪仓跳过;旧版误抄开仓diag的_rej[coin]致NameError每轮中断整周期
             coin = inst.split("-")[0]
-            plan = "nantianmen" if coin in NAN_COINS else "beitianmen"
+            _pend = next((q for q in self.st.get("pending_realized") or []
+                          if q.get("inst") == inst and not q.get("partial")), None)
+            _quarantine = bool(_pend) or self._is_blacklisted(inst)
+            plan = (_pend or {}).get("plan") or ("nantianmen" if coin in NAN_COINS else "beitianmen")
             side = "long" if float(p.get("pos") or 0) > 0 else "short"
             if p.get("posSide") in ("long", "short"):
                 side = p["posSide"]
@@ -1316,9 +1358,14 @@ class Engine:
                 "leverage": int(float(p.get("lever") or PLANS[plan]["leverage"])),
                 "intended_sz": abs(float(p.get("pos") or 0)),
                 "intended_notional": float(p.get("notionalUsd") or 0),
-                "tp": 0, "sl": 0, "opened_at": now_iso(), "adopted": True,
+                "tp": 0, "sl": 0,
+                # M2-2.17保原opened_at:重置会绕过pending互斥/冷却身份
+                "opened_at": (_pend or {}).get("opened_at") or now_iso(),
+                "adopted": True, "quarantine": _quarantine,
                 "pos_id": p.get("posId")}
-            self.log({"action": "orphan_adopted", "inst": inst, "plan": plan, "side": side})
+            self.log({"action": "orphan_adopted", "inst": inst, "plan": plan,
+                      "side": side, "quarantine": _quarantine,
+                      "pending_reason": (_pend or {}).get("reason")})
             self.ensure_protection(inst)   # 残仓 tp/sl 为空必须补保护
 
     def reconcile_missing(self, live_by):
@@ -1703,7 +1750,7 @@ class Engine:
         if self.client.pos_mode() == "long_short_mode":
             body["posSide"] = meta["side"]
         try:
-            self.client.algo_order(body)
+            self._place_algo(body)
             return True
         except Exception as e:
             # TP/SL触发价被现价穿越(51277/51278)时按现价放宽距离重试一次，防中止循环
@@ -1716,7 +1763,7 @@ class Engine:
                     body["slTriggerPx"] = fmt(sl, tick)
                     body["algoClOrdId"] = cl_ord_id(meta["plan"], inst,
                                                     meta["side"] + "_algo2")
-                    self.client.algo_order(body)
+                    self._place_algo(body)
                     self.log({"action": "algo_protection_retry_ok", "inst": inst})
                     return True
             except Exception:
@@ -1810,7 +1857,7 @@ class Engine:
                       "suppress_s": 300})
             return False
         try:
-            self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
+            self._place_order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
         except OkxError as e:
             msg = str(e)
             if "51004" in msg:      # 张数超限：缩到上限 95% 重试一次
@@ -1837,7 +1884,7 @@ class Engine:
                               "inst": inst, "margin_est": meta["margin_est"],
                               "min_margin": min_margin, "sz": meta["sz"]})
                     return False
-                self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
+                self._place_order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
             elif any(c in msg for c in ("51050", "51052", "51053")):
                 # TP/SL 拒单降级：按最新 mark 重建重试；再拒则裸开+algo 补挂；补挂失败立即平仓
                 price = self.mark_px(inst) or price
@@ -1845,9 +1892,9 @@ class Engine:
                 meta.update(tp=tp, sl=sl, price=price, entry=price)
                 attach.update(tpTriggerPx=fmt(tp, tick), slTriggerPx=fmt(sl, tick))
                 try:
-                    self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
+                    self._place_order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
                 except OkxError:
-                    self.client.order(self.order_body(inst, side, sz, plan_name=plan_name))
+                    self._place_order(self.order_body(inst, side, sz, plan_name=plan_name))
                     self.st["positions"][inst] = meta
                     if not self.place_algo_protection(inst, meta):
                         self.close_position(inst, meta, "no_protection_abort")
@@ -1942,10 +1989,48 @@ class Engine:
     def _recent_fee(self, inst, margin=None, leverage=None, **kw):
         return self._fee_with_source(inst, margin, leverage, **kw)[0]
 
+    def _place_order(self, body):
+        """下单终闸:OKX顶层code=0但data[].sCode非0=拒单(BCH abort
+        sz56.5>余42.4被拒却当成功清跟踪排pending,孤儿循环4轮)。
+        sCode非0恒抛OkxError,调用方保留跟踪/冷却,绝不假装成交。"""
+        resp = self.client.order(body)
+        for row in resp or []:
+            scode = str((row or {}).get("sCode") or "0")
+            if scode != "0":
+                raise OkxError(scode, (row or {}).get("sMsg") or "order rejected", resp)
+        return resp
+
+    def _place_algo(self, body):
+        resp = self.client.algo_order(body)
+        for row in resp or []:
+            scode = str((row or {}).get("sCode") or "0")
+            if scode != "0":
+                raise OkxError(scode, (row or {}).get("sMsg") or "algo rejected", resp)
+        return resp
+
     def close_position(self, inst, meta, reason, sz=None):
         sz = sz or float(meta.get("sz") or 0)
+        # M2-2.17平仓量恒<=live余量:单币复查真相,sz>余量钳到余量
+        # (落袋后meta/live口径差不得把平仓单做成拒单);查无仓抛
+        # 51169由调用方confirm_closed对账,不假装平掉排重复pending。
+        _actual = self.client.positions(inst)
+        if not _actual:
+            raise OkxError("51169", "no position to close", None)
+        _live_sz = abs(float(_actual[0].get("pos") or 0))
+        if _live_sz <= 0:
+            raise OkxError("51169", "no position to close", None)
+        if sz >= _live_sz and (reason.startswith("pocket")
+                               or reason == "notional_cap_trim"):
+            # 落袋/trim量>=live余量=余仓已消失或口径全错,按51169
+            # 全平对账,绝不把全平冒充落袋继续跟踪负余量
+            raise OkxError("51169", "partial close sz >= live remaining", None)
+        if sz > _live_sz:
+            self.log({"action": "close_sz_clamped_to_live", "inst": inst,
+                      "plan": meta.get("plan"), "reason": reason,
+                      "sz_requested": sz, "sz_live": _live_sz})
+            sz = _live_sz
         _order_ts = int(time.time() * 1000)
-        self.client.order(self.order_body(inst, meta["side"], sz, reduce_only=True,
+        self._place_order(self.order_body(inst, meta["side"], sz, reduce_only=True,
                                           plan_name=meta["plan"]))
         # 名义按sz比例:落袋平1/4只应付1/4名义的费,旧版按全额margin算
         _meta_sz = float(meta.get("sz") or 0)
@@ -1996,9 +2081,19 @@ class Engine:
                 intended_notional=meta.get("intended_notional"))
             if _dev_act == "abort":
                 # 仅新开仓180s内向上偏离(LIT合约乘数类)平仓+拉黑
+                if time.time() < float(meta.get("abort_retry_ts") or 0):
+                    continue  # M2-2.17失败60s内不刷单,隔离仓不落袋
                 try:
-                    self.close_position(inst, meta, "margin_deviation_abort", abs(float(p["pos"])))
-                except Exception:
+                    self.close_position(inst, meta, "margin_deviation_abort", _live_sz)
+                except Exception as e:
+                    # 平不掉保留跟踪+拉黑隔离+60s重试,绝不清跟踪排pending
+                    meta["abort_retry_ts"] = time.time() + 60
+                    meta["quarantine"] = True
+                    self._blacklist_coin(inst, "margin_deviation_abort")
+                    self.log({"action": "margin_deviation_abort_close_failed",
+                              "inst": inst, "plan": meta["plan"],
+                              "live_sz": _live_sz, "retry_s": 60,
+                              "error": str(e)[:150]})
                     continue
                 self._blacklist_coin(inst, "margin_deviation_abort")
                 self.log({"action":"margin_deviation_abort_blacklist","inst":inst,
@@ -2006,7 +2101,7 @@ class Engine:
                 self.ledger.queue(inst, meta,
                     est_pnl=round(upl - abs(_notional) * 0.0005, 4),
                     reason="margin_deviation_abort",
-                    close_sz=abs(float(p["pos"])))  # M2-2.16余仓净估+全量close_sz,吸收落袋pending
+                    close_sz=_live_sz)  # M2-2.16余仓净估;2.17 close_sz=live余量
                 self.drop_tracking(inst); live_by.pop(inst,None); continue
             if _dev_act == "resync":
                 # 存量/向下偏离:报警+meta以live为准重同步,不平仓不拉黑;
@@ -2142,7 +2237,7 @@ class Engine:
                 if add_sz >= float(spec.get("minSz") or 0) and add_sz > 0:
                     try:
                         _add_ts = int(time.time() * 1000)
-                        self.client.order(self.order_body(inst, meta["side"], add_sz,
+                        self._place_order(self.order_body(inst, meta["side"], add_sz,
                                                           plan_name=meta["plan"]))
                         meta["sz"] = round(sz + add_sz, 8)
                         meta["intended_sz"] = round(
@@ -2177,7 +2272,10 @@ class Engine:
                         self.errors.append({"inst": inst, "error": str(e)[:150]})
                 continue
             # 浮盈先揣兜：南10%/北12% 保证金先落 1/4
-            if (margin and upl >= margin * plan["pocket_quarter_pct"]
+            _quarantined = bool(meta.get("quarantine") or self._is_blacklisted(inst)
+                or any(not q.get("partial") and q.get("inst") == inst
+                       for q in self.st.get("pending_realized") or []))
+            if (not _quarantined and margin and upl >= margin * plan["pocket_quarter_pct"]
                     and not self.st["pocket_done"].get(inst)
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 # 只在落袋成功后置位:51169整仓已消失时confirm_closed
@@ -2192,7 +2290,7 @@ class Engine:
             if meta.get("protection_failed"):
                 lines = (0.85, 0.65)
             stage = int(self.st["take_stage"].get(inst) or 0)
-            if (peak >= peak_min and stage < 2 and 0 < upl <= peak * lines[stage]
+            if (not _quarantined and peak >= peak_min and stage < 2 and 0 < upl <= peak * lines[stage]
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 frac = 0.25 if stage == 0 else 1 / 3
                 if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
@@ -2302,7 +2400,6 @@ class Engine:
             # M2-2.16存量双pending:同仓全平pending在队时落袋不单独
             # 入账,等全平总额吸收,防fills+history双记同一利润。
             if any(not q.get("partial") and q.get("inst") == item["inst"]
-                   and q.get("opened_at") == item.get("opened_at")
                    for q in self.st["pending_realized"]):
                 continue
             pnl = self._fetch_pocket_pnl(

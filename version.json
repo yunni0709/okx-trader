@@ -1,5 +1,5 @@
 {
-  "version": "S3.8",
+  "version": "S3.9",
   "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
-  "note": "漏报仓公开价估算浮盈触硬砍兜底平仓"
+  "note": "漏报>=10轮同样兜底硬砍"
 }

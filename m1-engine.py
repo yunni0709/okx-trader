@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.18"
+ENGINE_VERSION = "M2-2.19"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,20 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.19隔离强平假成功/孤儿循环复发(05:34巡检:2.18三次
+# quarantine_force_close sz56.5后85/73秒均orphan_adopted,BCH活仓
+# 全量未减,每轮记推算费~0.49;05:36-05:37再两轮同型)。根源类:
+# 平仓以"已发单"为终局而非"回执+live余量归零/减少"为终局:
+# _place_order只查sCode(空data/缺sCode/缺ordId都默认成功),close后
+# 不复查余量即log close+drop_tracking,仓还在->孤儿收养->再强平
+# 循环,错误码/ordId/order state全无记录无法判拒单还是未成交;
+# close clOrdId分钟幂等,同分钟重试还可能被交易所去重吞单。
+# 不变量:下单回执恒非空+sCode=0+ordId/algoId齐全才算受理;
+# close恒复查live余量<=平前-sz才算成交并log/drop/记费,未减恒抛
+# close_unfilled(带ordId/clOrdId/order state/accFillSz)保留跟踪
+# 按原路径重试,绝不假平/假费/清跟踪;close clOrdId每attempt唯一
+# (reduceOnly兜底不怕重发),开仓分钟幂等不变;隔离孤儿收养不补
+# algo保护(强平对象叠保护单只增干扰),收养后靠保留跟踪断循环。
 # M2-2.17 abort平不掉/孤儿循环/pending重复/开仓破顶(05:04巡检:
 # 南BCH落袋后余42.4,abort以原始全量56.5平仓4轮平不掉,孤儿收养
 # 重置opened_at反复落袋+abort,pending积8笔BCH占7 est+8.475重复;
@@ -1385,7 +1399,10 @@ class Engine:
             self.log({"action": "orphan_adopted", "inst": inst, "plan": plan,
                       "side": side, "quarantine": _quarantine,
                       "pending_reason": (_pend or {}).get("reason")})
-            self.ensure_protection(inst)   # 残仓 tp/sl 为空必须补保护
+            if not _quarantine:
+                self.ensure_protection(inst)   # 残仓 tp/sl 为空必须补保护
+            # M2-2.19隔离孤儿是强平对象,不补algo保护:反复收养叠保护单
+            # 只增干扰,断循环靠close验证失败保留跟踪不再drop/re-adopt
 
     def reconcile_missing(self, live_by):
         """漏报处理：51169 证据或历史候选确认平仓；否则保留跟踪防叠仓、估算单独计。"""
@@ -1677,7 +1694,13 @@ class Engine:
                 "side": ("sell" if side == "long" else "buy") if reduce_only
                         else ("buy" if side == "long" else "sell"),
                 "ordType": "market", "sz": fmt_sz(sz, spec["lotSz"]),
-                "clOrdId": cl_ord_id(plan_name, inst, side + ("_close" if reduce_only else ""))}
+                # M2-2.19 close每attempt唯一clOrdId:分钟幂等会让同分钟
+                # 重试被去重吞单假成功;reduceOnly兜底,重发不反向开仓。
+                # 开仓保持分钟幂等防双开。
+                "clOrdId": (cl_ord_id(plan_name, inst, side + "_close")
+                            + format(int(time.time() * 1000) & 0xFFFFFFFF, "08x"))
+                           if reduce_only else
+                           cl_ord_id(plan_name, inst, side)}
         if reduce_only:
             body["reduceOnly"] = "true"
         if self.client.pos_mode() == "long_short_mode":
@@ -2011,20 +2034,30 @@ class Engine:
     def _place_order(self, body):
         """下单终闸:OKX顶层code=0但data[].sCode非0=拒单(BCH abort
         sz56.5>余42.4被拒却当成功清跟踪排pending,孤儿循环4轮)。
-        sCode非0恒抛OkxError,调用方保留跟踪/冷却,绝不假装成交。"""
+        M2-2.19回执恒严格:空data/缺sCode/缺ordId一律no_receipt抛错
+        (2.18强平三轮无错误码无ordId记录,假成功无从判因),只有
+        sCode=0+ordId齐全才算受理;成交与否由close余量复查定终局。"""
         resp = self.client.order(body)
-        for row in resp or []:
-            scode = str((row or {}).get("sCode") or "0")
-            if scode != "0":
-                raise OkxError(scode, (row or {}).get("sMsg") or "order rejected", resp)
+        if not resp:
+            raise OkxError("no_receipt", "empty order response data", resp)
+        for row in resp:
+            scode = str((row or {}).get("sCode") or "")
+            if scode != "0" or not (row or {}).get("ordId"):
+                raise OkxError(scode or "no_receipt",
+                               (row or {}).get("sMsg") or "order not accepted",
+                               resp)
         return resp
 
     def _place_algo(self, body):
         resp = self.client.algo_order(body)
-        for row in resp or []:
-            scode = str((row or {}).get("sCode") or "0")
-            if scode != "0":
-                raise OkxError(scode, (row or {}).get("sMsg") or "algo rejected", resp)
+        if not resp:
+            raise OkxError("no_receipt", "empty algo response data", resp)
+        for row in resp:
+            scode = str((row or {}).get("sCode") or "")
+            if scode != "0" or not (row or {}).get("algoId"):
+                raise OkxError(scode or "no_receipt",
+                               (row or {}).get("sMsg") or "algo not accepted",
+                               resp)
         return resp
 
     def close_position(self, inst, meta, reason, sz=None):
@@ -2049,8 +2082,43 @@ class Engine:
                       "sz_requested": sz, "sz_live": _live_sz})
             sz = _live_sz
         _order_ts = int(time.time() * 1000)
-        self._place_order(self.order_body(inst, meta["side"], sz, reduce_only=True,
-                                          plan_name=meta["plan"]))
+        _body = self.order_body(inst, meta["side"], sz, reduce_only=True,
+                                plan_name=meta["plan"])
+        _resp = self._place_order(_body)
+        _ord_id = (_resp[0] or {}).get("ordId")
+        # M2-2.19成交终局=live余量实际减少,不是发单受理:BCH强平
+        # 三轮sCode路径无报错却全量未减,旧版直接log close记推算费
+        # drop跟踪->孤儿收养循环。现复查余量(短重试容成交回报延迟),
+        # 未减恒抛close_unfilled带ordId/order state,调用方保留跟踪
+        # 重试;查余量失败同样抛错不假平(下轮51169对账收口)。
+        _expect = max(_live_sz - sz, 0.0)
+        _remain = None
+        for _try in range(3):
+            _after = self.client.positions(inst)
+            _remain = abs(float(_after[0].get("pos") or 0)) if _after else 0.0
+            if _remain <= _expect + max(1e-8, _live_sz * 0.0001):
+                break
+            if _try < 2:
+                time.sleep(0.4)
+        if _remain is None or _remain > _expect + max(1e-8, _live_sz * 0.0001):
+            _ostate = {}
+            try:
+                _orows = self.client.request(
+                    "GET", f"/api/v5/trade/order?instId={inst}&ordId={_ord_id}",
+                    private=True) or []
+                _ostate = _orows[0] if _orows else {}
+            except Exception:
+                pass
+            self.log({"action": "close_unfilled_live_remaining", "inst": inst,
+                      "plan": meta["plan"], "reason": reason, "sz": sz,
+                      "live_before": _live_sz, "live_after": _remain,
+                      "ord_id": _ord_id, "cl_ord_id": _body.get("clOrdId"),
+                      "order_state": _ostate.get("state"),
+                      "acc_fill_sz": _ostate.get("accFillSz")})
+            raise OkxError("close_unfilled",
+                           f"live {_remain} > expected {_expect} "
+                           f"ordId={_ord_id} state={_ostate.get('state')} "
+                           f"accFillSz={_ostate.get('accFillSz')}", _resp)
         # 名义按sz比例:落袋平1/4只应付1/4名义的费,旧版按全额margin算
         _meta_sz = float(meta.get("sz") or 0)
         _ratio = (sz / _meta_sz) if _meta_sz else 1.0
@@ -2061,7 +2129,8 @@ class Engine:
             side="sell" if meta["side"] == "long" else "buy",
             since_ms=_order_ts)
         _row = {"action": "close", "inst": inst, "plan": meta["plan"],
-                "reason": reason, "sz": sz, "fee": _fee, "fee_source": _src}
+                "reason": reason, "sz": sz, "fee": _fee, "fee_source": _src,
+                "ord_id": _ord_id, "live_after": _remain}
         if _rej:
             _row["fee_magnitude_rejected"] = True
         self.log(_row)

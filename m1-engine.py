@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.22"
+ENGINE_VERSION = "M1-1.23"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -31,10 +31,10 @@ SAME_COIN_COOLDOWN_S = 30
 # 南强杠杆50→35、单仓60→40、上限8→6、门槛0.0012→0.0016。北池剔除
 # 51004张数上限过小的INJ/OP（缩量后只剩粉尘仓），换TON/WIF。
 PLANS["beitianmen"].update(leverage=25, strong_leverage=25, max_margin=120,
-    add_cap=120, open_cap_hour=12, min_score=0.0005, risk_pct=0.02,
+    add_cap=120, open_cap_hour=16, min_score=0.0003, risk_pct=0.02,
     coins=["NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "WIF", "FIL", "AVAX"])
 PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
-    add_cap=40, open_cap_hour=8, min_score=0.0012)
+    add_cap=40, open_cap_hour=12, min_score=0.0008)
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
 # 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
@@ -1019,6 +1019,9 @@ class Engine:
                 margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
                 sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
                 margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
+                # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
+                margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12))
+                margin = min(margin, plan["max_margin"])
                 min_margin = 20 if plan_name == "beitianmen" else 5
                 if margin < min_margin:
                     self.log({"action": "open_skip_margin_too_small", "plan": plan_name,

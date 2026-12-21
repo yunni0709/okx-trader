@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.2"
+ENGINE_VERSION = "M1-1.3"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -121,6 +121,14 @@ class Engine:
         self.snapshot_path = snapshot_path or os.path.join(HERE, "snapshot_app.json")
         self.log_path = log_path or os.path.join(HERE, "trades_app.jsonl")
         self.st = self.store.load()
+        # 存量旧冷却钳到最多2分钟：防叠仓靠开仓前查实际持仓，不靠长时间冷却卡死币池
+        _cap = time.time() + 120
+        for _inst, _until in list((self.st.get("cooldown_until") or {}).items()):
+            try:
+                if float(_until) > _cap:
+                    self.st["cooldown_until"][_inst] = _cap
+            except (TypeError, ValueError):
+                pass
         self.recent, self.errors = [], []
         self.ledger = SafeLedger(self.st, self.log)
         self.market = MarketCache(client)
@@ -473,8 +481,12 @@ class Engine:
                     if "51169" in str(e):
                         self.confirm_closed(inst, meta, "no_position_51169", upl)
                     continue
-                self.ledger.queue(inst, meta, est_pnl=upl, reason="dust_cleanup",
-                                  close_sz=abs(float(p["pos"])))
+                # 粉尘护栏：同币只排一次 pending，清理后2分钟内不接管残仓重复清理
+                if not any(q.get("inst") == inst and q.get("reason") == "dust_cleanup"
+                           for q in self.st.get("pending_realized") or []):
+                    self.ledger.queue(inst, meta, est_pnl=upl, reason="dust_cleanup",
+                                      close_sz=abs(float(p["pos"])))
+                self.st["cooldown_until"][inst] = time.time() + 120
                 self.log({"action": "dust_position_closed", "inst": inst,
                           "plan": meta["plan"], "margin": margin, "upl": upl})
                 self.drop_tracking(inst)

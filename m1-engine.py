@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.40"
+ENGINE_VERSION = "M1-1.41"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -68,7 +68,7 @@ def rank_universe(tickers, exclude_coins):
             spread = (float(r["askPx"]) - float(r["bidPx"])) / last * 10000
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             continue
-        if last <= 0 or op <= 0 or vol < 5_000_000 or spread >= 8:
+        if last <= 0 or op <= 0 or vol < 5_000_000 or spread >= 20:
             continue
         chg = last / op - 1
         if not 0.005 <= abs(chg) <= 0.25:

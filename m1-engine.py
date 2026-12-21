@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.20"
+ENGINE_VERSION = "M2-2.21"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -622,6 +622,37 @@ class SafeLedger(Ledger):
                       "amount_status": "已含全平入账总额"})
         return len(dropped)
 
+    def resolve_full_pendings(self, inst, plan, resolution,
+                              booked_pnl=None, pos_id=None,
+                              queued_before_ms=None):
+        """M2-2.21终局入账原子核销同币全平pending。
+
+        06:02 BCH missing历史入账-2.1187后,04:52 held pending
+        est+8.475仍挂账:两条入账路径(pending_realized_booked/
+        missing_position_history_booked)不互斥,pending后续再消费
+        历史=重复计盈。不变量:同一仓位只允许一个终局入账;任一
+        路径booked恒核销同inst(+plan)全平pending并留resolution
+        指向终局记录,est_pnl不得在真实入账后继续挂账。同币全平
+        pending恒一笔且开仓被pending拦截,同inst全平pending必属
+        本仓终局,不存在误核销新仓。queued_before_ms供启动存量
+        核销:只核销终局入账时刻之前排队的pending。"""
+        resolved = [q for q in self.st["pending_realized"]
+                    if not q.get("partial") and q.get("inst") == inst
+                    and (not plan or q.get("plan") == plan)
+                    and (not queued_before_ms
+                         or (0 < _iso_ms(q.get("queued_at")) < queued_before_ms))]
+        for q in resolved:
+            self.st["pending_realized"].remove(q)
+            self.log({"action": "pending_resolved_by_terminal_booking",
+                      "plan": q.get("plan"), "inst": inst,
+                      "reason": q.get("reason"),
+                      "est_pnl": q.get("est_pnl"),
+                      "realized_pnl": None,
+                      "booked_realized_pnl": booked_pnl,
+                      "resolution": resolution, "posId": pos_id,
+                      "amount_status": "已核销:终局入账已计,估算不再挂账"})
+        return len(resolved)
+
     def book_history(self, hist_rows, tracked_insts=None):
         tracked = set(tracked_insts or [])
         counted = set(self.st["counted_pos_ids"])
@@ -652,8 +683,19 @@ class SafeLedger(Ledger):
                               "amount_status": "待对账"})
                 continue
             _stale_pos = False
+            _opened0 = _iso_ms(item.get("opened_at"))
             _hh=[h for h in hist_rows if item.get("pos_id") and str(h.get("posId") or "")==str(item.get("pos_id"))
-                 and int(h.get("uTime") or 0) > _iso_ms(item.get("opened_at"))]
+                 and int(h.get("uTime") or 0) > _opened0]
+            if not _hh:
+                # M2-2.21存量held核销:BCH终局已由missing路径入账
+                # (counted),pending的pos_id缺失/错位时旧版匹配不上
+                # 一直挂账。同inst已入账全平历史uTime>本仓开仓必为
+                # 本仓终局(同币净额不重叠、开仓被pending拦截),
+                # 立即按already_counted核销,不等attempts>=100。
+                _hh=[h for h in hist_rows if h.get("instId") == item["inst"]
+                     and int(h.get("uTime") or 0) > _opened0
+                     and _hist_counted(counted, h, _opened0)
+                     and _full_close_evidence(h, item.get("close_sz")) is True]
             if item.get("pos_id") and not _hh:
                 item["pos_id"] = None; _stale_pos = True  # 旧posId无新历史,清掉匹配新行
             if _hh and not _hist_counted(counted, _hh[0], _iso_ms(item.get("opened_at"))):
@@ -680,6 +722,10 @@ class SafeLedger(Ledger):
                     _register_rotate_cooldown(self.st, item["inst"],
                         item.get("plan"), None, item.get("reason"),
                         pnl=float(_h[0].get("realizedPnl") or 0) if _h else None)
+                self.resolve_full_pendings(item["inst"], item.get("plan"),
+                    "pending_already_counted_drop",
+                    float(_h[0].get("realizedPnl") or 0) if _h else None,
+                    _h[0].get("posId") if _h else None)
                 continue
             opened_ms = _iso_ms(item.get("opened_at"))
             queued_ms = _iso_ms(item.get("queued_at"))
@@ -757,6 +803,8 @@ class SafeLedger(Ledger):
                         item.get("plan"), None, item.get("reason"),
                         pnl=pnl_total)
                 self.st["pending_realized"].remove(item); booked += 1
+                self.resolve_full_pendings(item["inst"], plan,
+                    "pending_realized_booked", pnl_total, h0.get("posId"))
             else:
                 item["attempts"] = int(item.get("attempts") or 0) + 1
                 # 同币历史行全部已入账且卡100轮以上：这是无posId的重复pending，
@@ -768,6 +816,9 @@ class SafeLedger(Ledger):
                     _cleared = _clear_pocket_booked(self.st, item["inst"],
                                                     item.get("opened_at"))
                     self.drop_pocket_pendings(item["inst"], item.get("opened_at"))
+                    self.resolve_full_pendings(item["inst"], item.get("plan"),
+                        "pending_duplicate_all_counted_drop",
+                        round(sum(float(h.get("realizedPnl") or 0) for h in same),4))
                     self.log({"action": "pending_duplicate_all_counted_drop",
                               "plan": item.get("plan"), "inst": item["inst"],
                               "attempts": item["attempts"],
@@ -1130,6 +1181,19 @@ class Engine:
                       "reason": _dq.get("reason"), "partial": bool(_dq.get("partial")),
                       "est_pnl": _dq.get("est_pnl"), "realized_pnl": None,
                       "amount_status": "重复pending已去重,保留最早一笔对账"})
+        # M2-2.21存量held核销:终局入账行已在动作日志(BCH 06:02
+        # missing入账-2.1187)但pending est+8.475仍挂账时,启动按
+        # 日志终局记录核销其之前排队的同币全平pending,不改账。
+        for _r in list(self.recent):
+            if _r.get("action") in ("missing_position_history_booked",
+                                    "pending_realized_booked") and _r.get("inst") \
+                    and _iso_ms(_r.get("ts")):  # 无ts不核销,防误清新pending
+                self.ledger.resolve_full_pendings(
+                    _r["inst"], _r.get("plan"),
+                    "startup:" + str(_r.get("action")),
+                    _r.get("history_realized_pnl", _r.get("realized_pnl")),
+                    _r.get("posId"),
+                    queued_before_ms=_iso_ms(_r.get("ts")))
         self.market = MarketCache(client)
         self._sig_cache, self._inst_cache = {}, {}
         self._scan_cache = (0, [])
@@ -1640,6 +1704,10 @@ class Engine:
                 counted.add(_counted_key(h0))
                 self.st["counted_pos_ids"] = list(counted)[-500:]
                 self.ledger.drop_pocket_pendings(inst, meta.get("opened_at"))
+                # M2-2.21:BCH held est+8.475与missing入账-2.1187并存
+                # 根源在此——终局入账恒原子核销同币全平pending。
+                self.ledger.resolve_full_pendings(inst, plan,
+                    "missing_position_history_booked", pnl_total, pos_id)
                 self.log({"action": "missing_position_history_booked", "inst": inst,
                           "plan": plan, "realized_pnl": pnl, "posId": pos_id,
                           "history_realized_pnl": pnl_total,
@@ -1652,6 +1720,9 @@ class Engine:
                 _cleared = _clear_pocket_booked(self.st, inst,
                                                 meta.get("opened_at"))
                 self.ledger.drop_pocket_pendings(inst, meta.get("opened_at"))
+                self.ledger.resolve_full_pendings(inst, meta["plan"],
+                    "missing_position_history_already_counted",
+                    float(h0.get("realizedPnl") or 0), pos_id)
                 self.log({"action": "missing_position_history_already_counted_drop_tracking",
                           "inst": inst, "plan": meta["plan"], "posId": pos_id,
                           "realized_pnl": float(h0.get("realizedPnl") or 0),

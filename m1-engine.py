@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.8"
+ENGINE_VERSION = "M1-1.9"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -43,7 +43,7 @@ PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
 # 南仓机会槽：扫盘前3且|24h|>=4%的强趋势币可进南候选；南满仓时若
 # 最弱仓浮亏且持有>20分钟、机会信号强，轮动最弱仓腾位（同币同账户
 # 不能南北同持，归属按实际开仓计划记，北自动避开已持币）。
-STOCK_TOKENS = {"NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL",
+STOCK_TOKENS = {"BTC", "ETH", "NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL",
     "SOXL", "SOXS", "SNDK", "MU", "SKHYNIX", "COIN", "MSTR", "HOOD",
     "PLTR", "AMD", "INTC", "NFLX", "BABA", "PDD", "NIO", "XPEV", "LI"}
 
@@ -675,7 +675,7 @@ class Engine:
             if meta.get("protection_failed"):
                 lines = (0.85, 0.65)
             stage = int(self.st["take_stage"].get(inst) or 0)
-            if (peak >= peak_min and stage < 2 and upl <= peak * lines[stage]
+            if (peak >= peak_min and stage < 2 and 0 < upl <= peak * lines[stage]
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 180):
                 frac = 1 / 3 if stage == 0 else 0.5
                 if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
@@ -822,7 +822,7 @@ class Engine:
             slots = plan["max_positions"] - len(held)
             scan = self.scan_universe()
             if plan_name == "beitianmen" and scan:
-                plan_coins = [r["coin"] for r in scan]
+                plan_coins = [r["coin"] for r in scan[:8]]
             elif plan_name == "nantianmen":
                 opp = [r["coin"] for r in scan[:3] if abs(r["chg24h"]) >= 0.04]
                 plan_coins = list(plan["coins"]) + [c for c in opp

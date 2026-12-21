@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.4"
+ENGINE_VERSION = "M2-2.5"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -133,7 +133,9 @@ class SafeLedger(Ledger):
             if item.get("partial"):
                 self.st["pending_realized"].remove(item)
                 self.log({"action": "partial_pending_dropped_book_on_full_close",
-                          "plan": item.get("plan"), "inst": item.get("inst")})
+                          "plan": item.get("plan"), "inst": item.get("inst"),
+                          "realized_pnl": None, "fee": None,
+                          "amount_status": "部分落袋待全平入账"})
                 continue
             if (item["inst"] in tracked and not item.get("pos_id")
                     and int(item.get("attempts") or 0) < 30):
@@ -144,7 +146,16 @@ class SafeLedger(Ledger):
                     self.log({"action": "pending_held_position_still_tracked",
                               "plan": item.get("plan"), "inst": item.get("inst")})
                 continue
+            _stale_pos = False
             if item.get("pos_id") and str(item["pos_id"]) in counted:
+                _hh=[h for h in hist_rows if str(h.get("posId") or "")==str(item.get("pos_id"))]
+                if _hh and int(_hh[0].get("uTime") or 0) <= _iso_ms(item.get("opened_at")):
+                    # M2-2.5:posId是上一笔同币交易的旧id(ASTS-0.72费入账亏不入账),
+                    # 历史早于本仓开仓=未入账,清旧posId走正常匹配,禁止already_counted误丢
+                    counted.discard(str(item["pos_id"]))
+                    self.st["counted_pos_ids"] = list(counted)[-500:]
+                    item["pos_id"] = None; _stale_pos = True
+            if not _stale_pos and item.get("pos_id") and str(item["pos_id"]) in counted:
                 self.st["pending_realized"].remove(item)
                 _h=[h for h in hist_rows if str(h.get("posId") or "")==str(item.get("pos_id"))]
                 self.log({"action": "pending_already_counted_drop",
@@ -154,6 +165,10 @@ class SafeLedger(Ledger):
                           "fee_source": "real" if _h else None,
                           "fee_counted_elsewhere": True,
                           "amount_status": "已入账金额回传" if _h else "金额未回传"})
+                if _h and float(_h[0].get("realizedPnl") or 0) < 0:
+                    _cd = 1800 if item.get("plan") == "beitianmen" else 600
+                    self.st["cooldown_until"][item["inst"]] = max(
+                        float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + _cd)
                 continue
             opened_ms = _iso_ms(item.get("opened_at"))
             queued_ms = _iso_ms(item.get("queued_at"))
@@ -346,6 +361,14 @@ class Engine:
                                getattr(cfg, "update_check_seconds", 60))
 
     def log(self, obj):
+        # M2-2.5费用来源不变量:凡带fee的行必须带fee_source real/estimated,
+        # 缺失视为bug在中央log兜底推断并标inferred(历史入账=real,其余=estimated),
+        # 禁止空间再出现来源未记录。推断不冒充原始字段,fee_source_inferred明示。
+        if obj.get("fee") is not None and not obj.get("fee_source"):
+            _act = str(obj.get("action") or "")
+            obj["fee_source"] = "real" if ("booked" in _act or "already_counted" in _act
+                                           or "drop_tracking" in _act) else "estimated"
+            obj["fee_source_inferred"] = True
         # 每笔真实手续费同步进累计（入账行已单独计，防重复）
         try:
             # M2-2.3费用幂等:入账行费用已由入账代码计入(missing/pending booked),
@@ -508,6 +531,7 @@ class Engine:
                         meta["pos_id"] = lp["posId"]
                     mc.pop(inst, None)
                     meta.pop("fallback_no_position", None)
+                    live_by[inst] = lp  # M2-2.5注入live_by,本轮snapshot/manage即恢复live,不再显示待核实
                     self.log({"action": "unverified_recovered_single_check",
                               "inst": inst, "plan": meta.get("plan")})
                     continue
@@ -526,6 +550,32 @@ class Engine:
                                   "missing_count": mc[inst]})
                         self.st["cooldown_until"][inst] = time.time() + 30
                         self.drop_tracking(inst)
+                        continue
+                    # M2-2.5待核实终局不变量:单币查空+有成交记录旧版无分支,
+                    # AVAX漏报26分钟无限期待核实。连续3次单币查空(或开仓>10分钟
+                    # 且missing>=10)强制兜底平仓探针:有仓真平入pending对账,
+                    # 51169无仓确认清跟踪排pending等历史,禁止无限期待核实。
+                    meta["unverified_empty_checks"] = int(meta.get("unverified_empty_checks") or 0) + 1
+                    try:
+                        _age_s = time.time() - datetime.datetime.fromisoformat(
+                            meta.get("opened_at") or "").timestamp()
+                    except Exception:
+                        _age_s = 9999
+                    if meta["unverified_empty_checks"] >= 3 or _age_s >= 600:
+                        self.log({"action": "unverified_terminal_close_probe",
+                                  "inst": inst, "plan": meta.get("plan"),
+                                  "missing_count": mc[inst],
+                                  "empty_checks": meta["unverified_empty_checks"],
+                                  "age_s": round(_age_s)})
+                        try:
+                            self.close_position(inst, meta, "unverified_terminal")
+                            self.confirm_closed(inst, meta, "unverified_terminal_close_ok")
+                        except OkxError as e:
+                            if "51169" in str(e):
+                                meta["fallback_no_position"] = True
+                                self.confirm_closed(inst, meta, "no_position_51169")
+                            else:
+                                self.errors.append({"inst": inst, "error": str(e)[:150]})
                         continue
             if meta.get("fallback_no_position") and mc[inst] >= MISSING_CONFIRM_ROUNDS:
                 self.confirm_closed(inst, meta, "no_position_51169")
@@ -1379,9 +1429,19 @@ class Engine:
                     self.st.get("refill_history", {}).get(plan_name, []),
                     sig.get("score"))
                 if not _refill:
-                    self.log({"action": "open_rate_cap_hard_skip", "plan": plan_name,
-                              "inst": sig["inst"], "opens_last_hour": len(hist),
-                              "cap": plan["open_cap_hour"], "positions": _pos_n})
+                    # M2-2.5 skip限频聚合:每币10分钟一条(旧版每轮4条刷屏43条淹没明细)
+                    _sk = self.st.setdefault("skip_log_at", {})
+                    _key = f"{plan_name}:{sig['inst']}"
+                    if time.time() - float(_sk.get(_key, 0)) >= 600:
+                        _sk[_key] = time.time()
+                        self.log({"action": "open_rate_cap_hard_skip", "plan": plan_name,
+                                  "inst": sig["inst"], "opens_last_hour": len(hist),
+                                  "cap": plan["open_cap_hour"], "positions": _pos_n,
+                                  "suppressed_since_last": int(self.st.setdefault(
+                                      "skip_suppressed", {}).pop(_key, 0))})
+                    else:
+                        _sup = self.st.setdefault("skip_suppressed", {})
+                        _sup[_key] = int(_sup.get(_key, 0)) + 1
                     continue
                 self.st.setdefault("refill_history", {}).setdefault(
                     plan_name, []).append(time.time())
@@ -1563,7 +1623,7 @@ class Engine:
         finally:
             # 快照每轮必写（含错误与心跳），状态原子写
             try:
-                self.last_snapshot = self.snapshot(live)
+                self.last_snapshot = self.snapshot(list(live_by.values()) if 'live_by' in dir() else live)
                 self.bus.emit("snapshot", self.last_snapshot)
                 if self.errors: self.bus.emit("error", self.errors[-1])
             except Exception as e:

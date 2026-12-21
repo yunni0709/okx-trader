@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.23"
+ENGINE_VERSION = "M1-1.24"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -613,7 +613,8 @@ class Engine:
         self.st["positions"][inst] = meta
         self._record_open(plan_name, inst)
         self.log({"action": "open", "plan": plan_name, "inst": inst, "side": side,
-                  "margin_est": meta["margin_est"], "leverage": leverage, "tp": tp, "sl": sl})
+                  "margin_est": meta["margin_est"], "leverage": leverage, "tp": tp, "sl": sl,
+                  "fee": self._recent_fee(inst)})
         return True
 
     def _record_open(self, plan_name, inst):
@@ -621,11 +622,25 @@ class Engine:
         self.st["last_open_ts"][plan_name + ":" + inst] = time.time()
         self.st.setdefault("coin_open_ts", {}).setdefault(inst, []).append(time.time())
 
+    def _recent_fee(self, inst):
+        """查最近成交手续费（真实 fills，不估算）；失败返回 None。"""
+        try:
+            rows = self.client.request(
+                "GET", f"/api/v5/trade/fills?instType=SWAP&instId={inst}&limit=5",
+                private=True)
+            now_ms = time.time() * 1000
+            fees = [float(r.get("fee") or 0) for r in rows
+                    if now_ms - float(r.get("ts") or 0) < 120000]
+            return round(sum(fees), 6) if fees else None
+        except Exception:
+            return None
+
     def close_position(self, inst, meta, reason, sz=None):
         sz = sz or float(meta.get("sz") or 0)
         self.client.order(self.order_body(inst, meta["side"], sz, reduce_only=True,
                                           plan_name=meta["plan"]))
-        self.log({"action": "close", "inst": inst, "plan": meta["plan"], "reason": reason, "sz": sz})
+        self.log({"action": "close", "inst": inst, "plan": meta["plan"], "reason": reason,
+                  "sz": sz, "fee": self._recent_fee(inst)})
 
     # ---- 持仓管理：硬砍/落袋/加仓/轮动 ----
     def manage_positions(self, live_by):
@@ -803,8 +818,9 @@ class Engine:
         meta["sz"] = round(sz - close_sz, 8)
         meta["last_pocket_ts"] = time.time()
         # M1-1.1：部分落袋不排 pending（旧逻辑错配历史入账）；全平后一次入账
-        self.log({"action": reason, "inst": inst, "close_sz": close_sz,
-                  "remaining_sz": meta["sz"], "upl": upl,
+        self.log({"action": reason, "inst": inst, "plan": meta["plan"],
+                  "close_sz": close_sz, "remaining_sz": meta["sz"], "upl": upl,
+                  "fee": self._recent_fee(inst),
                   "realized_deferred_to_full_close": True})
         return True
 

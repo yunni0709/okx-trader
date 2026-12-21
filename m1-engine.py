@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.12"
+ENGINE_VERSION = "M2-2.13"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,13 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.13规格冷却全路径(04:14 ZHONGJI 51121复发:04:11 diag cooldown
+# 后04:13轮动补开再拒)。根源类:规格闸只在候选循环,轮动更强候选/
+# 南机会轮动/strong_add/partial_close/保护单sz未全覆盖,且51121迁移
+# 移出永久拉黑时未同步规格冷却。 不变量:任何下单/轮动腾位路径先过
+# _spec_ok+拉黑,数量恒fmt_sz/quantize_sz,51121任一路径登记24h规格
+# 冷却;强信号冷却豁免永不豁免规格/拉黑/pending。pending金额:排队/
+# 快照/未对账行恒带amount_status+est_pnl(估算标注,入账才realized)。
 # M2-2.7合约校验前置(02:44 ZHONGJI 51121/XPL margin_est0.01):
 # 根源1 fmt按lotSz数量级定小数位,lotSz=0.25/2.5类步长被截断成非倍数
 # (0.25->"0.2")触发51121,是我方格式bug非币不可交易。Decimal按步长
@@ -344,6 +351,12 @@ class SafeLedger(Ledger):
              "queued_at": now_iso(), "est_pnl": est_pnl, "attempts": 0,
              "pos_id": meta.get("pos_id"), "reason": reason,
              "close_sz": close_sz, "partial": bool(partial), **extra})
+        # M2-2.13 pending金额回传:排队即带估算金额+待对账状态,
+        # realized_pnl恒None直至历史入账,估算绝不冒充已入账。
+        self.log({"action": "pending_queued", "plan": meta.get("plan"),
+                  "inst": inst, "reason": reason, "partial": bool(partial),
+                  "close_sz": close_sz, "est_pnl": est_pnl,
+                  "realized_pnl": None, "amount_status": "待对账"})
 
     def drop_pocket_pendings(self, inst, opened_at=None):
         """全平总额已入账时吸收未入账落袋pending:history realizedPnl
@@ -480,7 +493,7 @@ class SafeLedger(Ledger):
                     # 旧版pending/状态丢失时此为最后防线)
                     _register_rotate_cooldown(self.st, item["inst"],
                         item.get("plan"), None, item.get("reason"),
-                        pnl=float(_h[0].get("realizedPnl") or 0) if _h else None)
+                        pnl=pnl_total)
                 self.st["pending_realized"].remove(item); booked += 1
             else:
                 item["attempts"] = int(item.get("attempts") or 0) + 1
@@ -508,15 +521,21 @@ class SafeLedger(Ledger):
                     _cleared = _clear_pocket_booked(self.st, item["inst"],
                                                     item.get("opened_at"))
                     self.log({"action": "pending_old_drop_user_order",
-                              "plan": item.get("plan"), "inst": item["inst"],
+                              "plan": item["plan"], "inst": item["inst"],
                               "pocket_booked_cleared": _cleared,
+                              "est_pnl": item.get("est_pnl"),
+                              "realized_pnl": None,
+                              "amount_status": "金额未回传",
                               "attempts": item["attempts"]})
                     continue
                 if item["attempts"] >= 20 and not item.get("unreconciled_alerted"):
                     item["unreconciled_alerted"] = True
                     self.log({"action": "pending_realized_unreconciled_keep_waiting",
                               "plan": item["plan"], "inst": item["inst"],
-                              "attempts": item["attempts"]})
+                              "attempts": item["attempts"],
+                              "est_pnl": item.get("est_pnl"),
+                              "realized_pnl": None,
+                              "amount_status": "待对账"})
         return booked
 
 class EventBus:
@@ -808,7 +827,12 @@ def migrate_51121_blacklist(st):
     if st.get("blacklist_51121_migrated"): return []
     bad=st.setdefault("untradable_coins",[])
     moved=[c for c in ("ZHONGJI",) if c in bad]
-    for c in moved: bad.remove(c)
+    for c in moved:
+        bad.remove(c)
+        # M2-2.13:移出永久拉黑必须同步24h规格冷却,不得立即自由重试
+        st.setdefault("spec_bad_until",{})[c]=time.time()+24*3600
+        st.setdefault("cooldown_until",{})[c+"-USDT-SWAP"]=max(
+            float(st.setdefault("cooldown_until",{}).get(c+"-USDT-SWAP",0)),time.time()+24*3600)
     st["blacklist_51121_migrated"]=True
     return moved
 
@@ -990,7 +1014,32 @@ class Engine:
             self.log({"action":"candidate_skip_spec_step","inst":inst,
                       "lotSz":spec.get("lotSz"),"minSz":spec.get("minSz")})
             return False
+        # M2-2.13最小张数名义超单仓名义帽=开不出合规仓,候选前置剔除
+        # (旧注释声称此校验但代码未实现)。价格取不到不误杀,下单入口再验。
+        try:
+            _px=float(self.mark_px(inst) or 0)
+        except Exception:
+            _px=0
+        if _px>0:
+            _cap=1400 if plan_name=="nantianmen" else 3000
+            if min_sz*ct*_px>_cap:
+                self.st.setdefault("spec_bad_until",{})[coin]=time.time()+24*3600
+                self.log({"action":"candidate_skip_spec_min_notional","inst":inst,
+                          "lotSz":spec.get("lotSz"),"minSz":spec.get("minSz"),
+                          "ctVal":spec.get("ctVal"),"min_notional":round(min_sz*ct*_px,2),
+                          "cap":_cap})
+                return False
         return True
+    def _rotate_candidate_blocked(self, inst):
+        """M2-2.13轮动腾位候选硬闸:已持/拉黑/规格坏/pending/冷却
+        任一命中不得作为更强候选触发平仓腾位,防平掉弱仓却补不开。"""
+        if inst in self.st.get("positions",{}):
+            return True
+        if self._is_blacklisted(inst) or not self._spec_ok(inst):
+            return True
+        if any(q.get("inst")==inst for q in self.st.get("pending_realized") or []):
+            return True
+        return time.time() < float(self.st.get("cooldown_until",{}).get(inst,0))
 
     def simulated_coins(self):
         """模拟盘可交易合约集（带模拟头请求 instruments），缓存进 state。
@@ -1016,9 +1065,11 @@ class Engine:
         if rows and time.time() - at < 8:
             return rows
         try:
-            rows = rank_universe(self.tickers(),
-                                 set(PLANS["nantianmen"]["coins"])
-                                 | set(self.st.get("untradable_coins", [])))
+            _now=time.time()
+            _excl=set(PLANS["nantianmen"]["coins"]) | set(self.st.get("untradable_coins", []))
+            _excl|={c for c,u in (self.st.get("spec_bad_until") or {}).items() if float(u or 0)>_now}
+            _excl|={c for c,u in (self.st.get("deviation_blacklist_until") or {}).items() if float(u or 0)>_now}
+            rows = rank_universe(self.tickers(), _excl)
             sim = self.simulated_coins()
             if sim:
                 rows = [r for r in rows if r["coin"] in sim]
@@ -1447,7 +1498,7 @@ class Engine:
         spec = self.instrument(inst); tick = float(spec["tickSz"])
         body = {"instId": inst, "tdMode": "isolated", "ordType": "oco",
                 "side": "sell" if meta["side"] == "long" else "buy",
-                "sz": fmt(float(meta.get("sz") or 0), float(spec["lotSz"])),
+                "sz": fmt_sz(float(meta.get("sz") or 0), spec["lotSz"]),
                 "reduceOnly": "true",
                 "tpTriggerPx": fmt(meta["tp"], tick), "tpOrdPx": "-1",
                 "slTriggerPx": fmt(meta["sl"], tick), "slOrdPx": "-1",
@@ -1481,6 +1532,9 @@ class Engine:
         inst, side = sig["inst"], sig["side"]
         if self._is_blacklisted(inst):  # M2-2.6下单入口终闸,任何路径不得绕过拉黑
             self.log({"action": "open_skip_blacklisted", "plan": plan_name, "inst": inst})
+            return False
+        if not self._spec_ok(inst, plan_name):  # M2-2.13下单入口规格终闸
+            self.log({"action": "open_skip_spec_bad", "plan": plan_name, "inst": inst})
             return False
         _order_ts = int(time.time() * 1000)
         # 开仓前单币实际持仓复查 fail-closed（防叠仓）
@@ -1819,7 +1873,7 @@ class Engine:
                 mom = 0.0
             mode = "strong" if mom >= 0.0015 else "weak" if mom <= 0.0003 else "normal"
             # 强势加仓：浮盈>10%保证金+强趋势，加 50% 一次，不加亏损仓
-            if (not self._is_blacklisted(inst)  # M2-2.6拉黑币存量仓不加仓
+            if (not self._is_blacklisted(inst) and self._spec_ok(inst, meta["plan"])  # M2-2.13加仓同过规格闸
                     and margin >= 5 and upl > margin * 0.10 and mode == "strong"
                     and not self.st["add_done"].get(inst)
                     and margin * 1.5 <= (25.0 if (meta["plan"] == "nantianmen"
@@ -1828,9 +1882,9 @@ class Engine:
                 price = self.mark_px(inst) or meta["price"]
                 spec = self.instrument(inst)
                 ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
-                add_sz = round_step(add_margin * meta["leverage"] / (price * ct),
-                                    float(spec["lotSz"]))
-                if add_sz > 0:
+                add_sz = quantize_sz(add_margin * meta["leverage"] / (price * ct),
+                                     spec["lotSz"])
+                if add_sz >= float(spec.get("minSz") or 0) and add_sz > 0:
                     try:
                         _add_ts = int(time.time() * 1000)
                         self.client.order(self.order_body(inst, meta["side"], add_sz,
@@ -1855,6 +1909,7 @@ class Engine:
                             _arow["fee_magnitude_rejected"] = True
                         self.log(_arow)
                     except Exception as e:
+                        self._blacklist_untradable(inst, e)  # M2-2.13加仓51121登记规格冷却
                         self.errors.append({"inst": inst, "error": str(e)[:150]})
                 continue
             # 浮盈先揣兜：南10%/北12% 保证金先落 1/4
@@ -1914,8 +1969,8 @@ class Engine:
                     rotate_coins = [r["coin"] for r in self._scan_cache[1][:8]] or plan["coins"]
                     for coin in rotate_coins:
                         cand = coin + "-USDT-SWAP"
-                        if cand in held or self._is_blacklisted(cand):
-                            continue
+                        if cand in held or self._rotate_candidate_blocked(cand):
+                            continue  # M2-2.13轮动候选全闸(规格/冷却/pending)
                         try:
                             if abs(self.signal(cand)["score"]) >= plan["strong_score"]:
                                 stronger = True; break
@@ -2001,12 +2056,13 @@ class Engine:
 
     def partial_close(self, inst, meta, sz, frac, reason, upl):
         spec = self.instrument(inst)
-        close_sz = round_step(sz * frac, float(spec["lotSz"]))
-        if close_sz <= 0 or close_sz >= sz:
+        close_sz = quantize_sz(sz * frac, spec["lotSz"])  # M2-2.13落袋同量化
+        if close_sz <= 0 or close_sz >= sz or close_sz < float(spec.get("minSz") or 0):
             return False
         try:
             _close_fee = self.close_position(inst, meta, reason, close_sz)
         except OkxError as e:
+            self._blacklist_untradable(inst, e)  # M2-2.13落袋51121登记规格冷却
             if "51169" in str(e):
                 # 整仓已消失(非落袋清跟踪):排全平pending对账全额
                 self.confirm_closed(inst, meta, "no_position_51169", upl)
@@ -2100,8 +2156,8 @@ class Engine:
         best = None
         for coin in opp_coins:
             inst = coin + "-USDT-SWAP"
-            if inst in self.st["positions"]:
-                continue
+            if inst in self.st["positions"] or self._rotate_candidate_blocked(inst):
+                continue  # M2-2.13南轮动候选全闸,防腾位后补不开
             try:
                 sig = self.signal(inst)
             except Exception:
@@ -2436,7 +2492,14 @@ class Engine:
                 self.st["cooldown_until"][sig["inst"]] = max(
                     float(self.st["cooldown_until"].get(sig["inst"], 0)), time.time() + 60)
                 self._blacklist_untradable(sig["inst"], e)
+                _sp={}
+                try:
+                    _sp=self.instrument(sig["inst"]) or {}
+                except Exception:
+                    pass
                 self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
+                          "lotSz": _sp.get("lotSz"), "minSz": _sp.get("minSz"),
+                          "ctVal": _sp.get("ctVal"),
                           "error": str(e)[:150]})
 
 
@@ -2519,7 +2582,11 @@ class Engine:
                                    "reason": q.get("reason"),
                                    "partial": bool(q.get("partial")),
                                    "close_sz": q.get("close_sz"),
-                                   "amount_status": "待对账" if q.get("reason") == "pocket_await_fill" else None,
+                                   "est_pnl": q.get("est_pnl"),
+                                   "realized_pnl": None,
+                                   "amount_status": "待对账",
+                                   "queued_at": q.get("queued_at"),
+                                   "opened_at": q.get("opened_at"),
                                    "attempts": q.get("attempts", 0),
                                    "held": bool(q.get("held_alerted"))}
                                   for q in self.st["pending_realized"][:30]], "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,

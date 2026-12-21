@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.11"
+ENGINE_VERSION = "M1-1.12"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -31,10 +31,10 @@ SAME_COIN_COOLDOWN_S = 30
 # 南强杠杆50→35、单仓60→40、上限8→6、门槛0.0012→0.0016。北池剔除
 # 51004张数上限过小的INJ/OP（缩量后只剩粉尘仓），换TON/WIF。
 PLANS["beitianmen"].update(leverage=25, strong_leverage=25, max_margin=120,
-    add_cap=120, open_cap_hour=8, min_score=0.0008, risk_pct=0.02,
+    add_cap=120, open_cap_hour=12, min_score=0.0005, risk_pct=0.02,
     coins=["NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "WIF", "FIL", "AVAX"])
 PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
-    add_cap=40, open_cap_hour=6, min_score=0.0016)
+    add_cap=40, open_cap_hour=8, min_score=0.0012)
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
 # 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
@@ -154,8 +154,14 @@ class SafeLedger(Ledger):
                 pnl = float(h0.get("realizedPnl") or 0)
                 plan = item["plan"]
                 self.st["realized"][plan] = round(self.st["realized"].get(plan, 0) + pnl, 4)
+                fees = self.st.setdefault("fees", {})
+                fees[plan] = round(fees.get(plan, 0) + abs(float(h0.get("fee") or 0)), 4)
+                fund = self.st.setdefault("funding", {})
+                fund[plan] = round(fund.get(plan, 0) + float(h0.get("fundingFee") or 0), 4)
                 self.log({"action": "pending_realized_booked", "plan": plan,
                           "inst": item["inst"], "realized_pnl": pnl,
+                          "fee": round(abs(float(h0.get("fee") or 0)), 4),
+                          "funding_fee": round(float(h0.get("fundingFee") or 0), 4),
                           "posId": h0.get("posId"), "match": "full_close_history"})
                 self.st["pending_realized"].remove(item); booked += 1
             else:
@@ -368,10 +374,16 @@ class Engine:
                 pnl = float(h0.get("realizedPnl") or 0)
                 plan = meta["plan"]
                 self.st["realized"][plan] = round(self.st["realized"].get(plan, 0) + pnl, 4)
+                fees = self.st.setdefault("fees", {})
+                fees[plan] = round(fees.get(plan, 0) + abs(float(h0.get("fee") or 0)), 4)
+                fund = self.st.setdefault("funding", {})
+                fund[plan] = round(fund.get(plan, 0) + float(h0.get("fundingFee") or 0), 4)
                 counted.add(pos_id)
                 self.st["counted_pos_ids"] = list(counted)[-500:]
                 self.log({"action": "missing_position_history_booked", "inst": inst,
-                          "plan": plan, "realized_pnl": pnl, "posId": pos_id})
+                          "plan": plan, "realized_pnl": pnl, "posId": pos_id,
+                          "fee": round(abs(float(h0.get("fee") or 0)), 4),
+                          "funding_fee": round(float(h0.get("fundingFee") or 0), 4)})
             else:
                 self.log({"action": "missing_position_history_already_counted_drop_tracking",
                           "inst": inst, "plan": meta["plan"], "posId": pos_id})
@@ -489,7 +501,7 @@ class Engine:
             return False
         plan = PLANS[plan_name]
         sl_pct = min(max(sig["atr_pct"] * 1.0, 0.0035), 0.7 / leverage)
-        tp_pct = max(sl_pct * 1.8, 0.0045, sig["atr_pct"] * plan["tp_atr_mult"])
+        tp_pct = max(sl_pct * 1.8, 0.006, sig["atr_pct"] * plan["tp_atr_mult"])
         tp, sl = rebuild_tp_sl(side, price, tp_pct, sl_pct, tick)
         attach = {"attachAlgoClOrdId": cl_ord_id(plan_name, inst, side + "_tpsl"),
                   "tpTriggerPx": fmt(tp, tick), "tpOrdPx": "-1",
@@ -555,6 +567,7 @@ class Engine:
     def _record_open(self, plan_name, inst):
         self.st["open_history"].setdefault(plan_name, []).append(time.time())
         self.st["last_open_ts"][plan_name + ":" + inst] = time.time()
+        self.st.setdefault("coin_open_ts", {}).setdefault(inst, []).append(time.time())
 
     def close_position(self, inst, meta, reason, sz=None):
         sz = sz or float(meta.get("sz") or 0)
@@ -597,13 +610,13 @@ class Engine:
             # 硬砍不变量：线必须在正常噪声之外。南1.8U/33保证金=价格0.16%就砍，
             # DOT两次开仓28/41秒被噪声硬砍纯送手续费。线抬到保证金12%，
             # 且开仓120秒内除非浮亏>20%保证金（灾难）不硬砍，给信号验证时间。
-            line = max(line, margin * 0.12) if margin else line
+            line = max(line, margin * 0.10) if margin else line
             try:
                 age_s = time.time() - datetime.datetime.fromisoformat(
                     meta.get("opened_at") or "").timestamp()
             except Exception:
                 age_s = 9999
-            if upl <= -line and (age_s >= 120 or upl <= -margin * 0.20):
+            if upl <= -line and (age_s >= 60 or upl <= -margin * 0.20):
                 try:
                     self.close_position(inst, meta, "hard_cut", abs(float(p["pos"])))
                 except OkxError as e:
@@ -674,7 +687,7 @@ class Engine:
             # 浮盈先揣兜：南10%/北12% 保证金先落 1/4
             if (margin and upl >= margin * plan["pocket_quarter_pct"]
                     and not self.st["pocket_done"].get(inst)
-                    and time.time() - float(meta.get("last_pocket_ts") or 0) >= 180):
+                    and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 self.partial_close(inst, meta, sz, 0.25, "pocket_quarter", upl)
                 self.st["pocket_done"][inst] = True
                 continue
@@ -686,7 +699,7 @@ class Engine:
                 lines = (0.85, 0.65)
             stage = int(self.st["take_stage"].get(inst) or 0)
             if (peak >= peak_min and stage < 2 and 0 < upl <= peak * lines[stage]
-                    and time.time() - float(meta.get("last_pocket_ts") or 0) >= 180):
+                    and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 frac = 1 / 3 if stage == 0 else 0.5
                 if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
                     self.st["take_stage"][inst] = stage + 1
@@ -853,6 +866,25 @@ class Engine:
                 continue
             power = plan_name == "nantianmen" and hour >= POWER_HOUR
             min_score = POWER_MIN_SCORE if power else plan["min_score"]
+            # 尺度自适应（用户2026-12-21：不断尝试调整、别卡死）：
+            # 每10分钟看一次：有空槽却开得太少→门槛放松15%；开满上限→收紧15%。
+            # 系数钳在0.6~1.6，调整记日志，战报可核。
+            adapt = self.st.setdefault("adapt", {})
+            rec = adapt.setdefault(plan_name, {"factor": 1.0, "ts": 0})
+            if time.time() - float(rec.get("ts", 0)) >= 600:
+                opens_h = len([t for t in self.st.get("open_history", {}).get(plan_name, [])
+                               if time.time() - t < 3600])
+                old_f = float(rec.get("factor", 1.0))
+                if slots > 0 and opens_h < plan["open_cap_hour"] * 0.3:
+                    rec["factor"] = max(0.6, old_f * 0.85)
+                elif opens_h >= plan["open_cap_hour"]:
+                    rec["factor"] = min(1.6, old_f * 1.15)
+                rec["ts"] = time.time()
+                if rec["factor"] != old_f:
+                    self.log({"action": "adapt_tune", "plan": plan_name,
+                              "factor": round(rec["factor"], 3),
+                              "opens_last_hour": opens_h, "slots": slots})
+            min_score = min_score * float(rec.get("factor", 1.0))
             cands = []
             for coin in plan["coins"]:
                 inst = coin + "-USDT-SWAP"
@@ -863,6 +895,10 @@ class Engine:
                 last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
                 if time.time() - last_open < SAME_COIN_COOLDOWN_S:
                     continue
+                coin_opens = [t for t in self.st.get("coin_open_ts", {}).get(inst, [])
+                              if time.time() - t < 4 * 3600]
+                if len(coin_opens) >= 4:
+                    continue
                 rec = self.st["hard_cut_history"].get(inst, {})
                 try:
                     sig = self.signal(inst)
@@ -870,6 +906,14 @@ class Engine:
                     self.errors.append({"inst": inst, "error": str(e)[:120]}); continue
                 if abs(sig["score"]) < min_score:
                     continue
+                if abs(sig["score"]) < 0.01:
+                    seen = self.st.setdefault("signal_seen", {})
+                    prev = seen.get(inst) or {}
+                    if not (prev.get("side") == sig["side"]
+                            and time.time() - float(prev.get("ts", 0)) < 180):
+                        seen[inst] = {"side": sig["side"], "ts": time.time()}
+                        continue
+                    seen[inst] = {"side": sig["side"], "ts": time.time()}
                 if plan_name == "beitianmen" and (sig["vol_quote_20h"] < 5_000_000
                                                   or sig["atr_pct"] > 0.02):
                     continue    # 北小币流动性过滤
@@ -963,6 +1007,8 @@ class Engine:
                 "equity_live": round(eq_live, 4),
                 "equity_est": None,
                 "realized_cum": self.st["realized"].get(plan_name, 0),
+                "fees_cum": (self.st.get("fees") or {}).get(plan_name, 0),
+                "funding_cum": (self.st.get("funding") or {}).get(plan_name, 0),
                 "position_count": len(rows), "positions": rows}
         snap = {"round": "M1", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
                 "simulated": True, "dry_run": self.cfg.dry_run,

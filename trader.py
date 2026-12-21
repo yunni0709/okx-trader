@@ -33,7 +33,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.9"
+VERSION = "S3.10"
 
 DEFAULTS = {
     "simulated": True,
@@ -479,6 +479,7 @@ def adopt_orphans(st, live):
         meta = {"plan": plan, "side": side, "margin_est": round(margin, 4),
                 "notional": round(abs(float(p.get("notionalUsd") or margin * lev)), 4),
                 "leverage": lev, "entry": float(p.get("avgPx") or 0),
+                "price": float(p.get("avgPx") or 0), "sz": abs(pos),  # S3.10: 漏报兜底估算/平仓需要
                 "tp": None, "sl": None, "adopted": True,
                 "opened_at": datetime.datetime.now().isoformat(timespec="seconds")}
         st["positions"][inst] = meta
@@ -593,12 +594,38 @@ def effective_min_score(plan_name, scores, base_min):
         return base_min, False
     return max(base_min * 5, 0.0015), True
 
+def queue_pending_realized(st, inst, meta):
+    # S3.10: 硬砍/轮动平仓删跟踪前先入队,后续轮次查平仓历史补记已实现(此前删跟踪后永不入账,南已实现冻结)
+    st.setdefault("pending_realized", []).append(
+        {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
+         "queued_at": datetime.datetime.now().isoformat(timespec="seconds")})
+
+def process_pending_realized(st):
+    pend = st.setdefault("pending_realized", [])
+    for item in list(pend):
+        try:
+            hist = http("GET", f"/api/v5/account/positions-history?instType=SWAP&instId={item['inst']}&limit=10", private=True)
+            counted = set(st.setdefault("counted_pos_ids", []))
+            try: opened_ms = int(datetime.datetime.fromisoformat(item.get("opened_at") or "").timestamp() * 1000)
+            except Exception: opened_ms = 0
+            cand = [h for h in (hist or []) if str(h.get("posId") or "") not in counted and int(h.get("uTime") or 0) > opened_ms]
+            if cand:
+                h0 = max(cand, key=lambda h: int(h.get("uTime") or 0))
+                if h0.get("posId"): st["counted_pos_ids"] = (st["counted_pos_ids"] + [str(h0["posId"])])[-500:]
+                pnl = float(h0.get("realizedPnl") or 0)
+                st["realized"][item["plan"]] = round(st["realized"].get(item["plan"], 0.0) + pnl, 4)
+                log({"action": "pending_realized_booked", "plan": item["plan"], "inst": item["inst"], "realized_pnl": pnl})
+                pend.remove(item)
+        except Exception as e:
+            log({"action": "pending_realized_error", "inst": item.get("inst"), "error": str(e)[:150]})
+
 def scan_once():
     st = load_state()
     live = positions()
     live_by_inst = {p["instId"]: p for p in live}
     if not DRY:
         adopt_orphans(st, live)  # S1.3: 先接管孤儿仓再管理/开仓
+        process_pending_realized(st)  # S3.10: 补记硬砍/轮动平仓的已实现
     # S1.9: 归属按开仓时计划冻结, 换币池不改历史归属
     # 清理已平仓记录 + 冷却，避免刚平就反手乱开
     st.setdefault("realized", {"beitianmen": 0.0, "nantianmen": 0.0})
@@ -613,6 +640,9 @@ def scan_once():
     for inst in list(st["positions"]):
         if inst in live_by_inst:
             st.setdefault("missing_count", {}).pop(inst, None)
+            _lp = live_by_inst[inst]; _lm = st["positions"][inst]  # S3.10: 老仓回填开仓价/张数
+            if not _lm.get("price") and _lp.get("avgPx"): _lm["price"] = float(_lp["avgPx"]); _lm["entry"] = float(_lp["avgPx"])
+            if not _lm.get("sz") and _lp.get("pos"): _lm["sz"] = abs(float(_lp["pos"]))
         if inst not in live_by_inst and not DRY:
             # S2.8: 持仓接口间歇漏报,连续3轮缺失才确认平仓,期间保留跟踪防重开叠仓
             mc = st.setdefault("missing_count", {}); mc[inst] = int(mc.get(inst, 0)) + 1
@@ -622,7 +652,7 @@ def scan_once():
                     _m = st["positions"][inst]
                     try:
                         _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
-                        _px = float(_t[0]["last"]); _en = float(_m.get("price") or 0); _not = float(_m.get("notional") or 0)
+                        _px = float(_t[0]["last"]); _en = float(_m.get("price") or _m.get("entry") or 0); _not = float(_m.get("notional") or 0)
                         if _en and _not:
                             _dir = 1 if _m["side"] == "long" else -1
                             _upl = _not * (_px - _en) / _en * _dir
@@ -658,12 +688,12 @@ def scan_once():
                             register_hard_cut(st, inst, meta["plan"], meta["side"], "stop_loss_close")
             except Exception as e:
                 log({"action": "realized_lookup_error", "inst": inst, "error": str(e)})
-            if not locals().get("cand") and mc.get(inst,0) < 30:
+            if not locals().get("cand"):  # S3.10: 无平仓历史候选永不删跟踪(NEAR满30轮被删且未入账教训),继续估算+兜底
                 log({"action":"position_missing_keep_tracking","inst":inst,"missing_count":mc.get(inst,0)})
                 _m = meta
                 try:
                     _t = http("GET", f"/api/v5/market/ticker?instId={inst}")
-                    _px = float(_t[0]["last"]); _en = float(_m.get("price") or 0); _not = float(_m.get("notional") or 0)
+                    _px = float(_t[0]["last"]); _en = float(_m.get("price") or _m.get("entry") or 0); _not = float(_m.get("notional") or 0)
                     if _en and _not:
                         _dir = 1 if _m["side"] == "long" else -1
                         _upl = _not * (_px - _en) / _en * _dir
@@ -692,6 +722,7 @@ def scan_once():
                 try: close(inst, meta["side"], abs(float(p["pos"])))
                 except Exception as e: log({"action": "hard_cut_error", "inst": inst, "error": str(e)}); continue
                 register_hard_cut(st, inst, meta["plan"], meta["side"], "hard_cut_fast")
+                queue_pending_realized(st, inst, meta)
                 del st["positions"][inst]; st["peak_upl"].pop(inst,None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); live_by_inst.pop(inst, None)
     # S2.1同向急跌降敞口: 同计划>=3仓同向且合计浮亏超线(北25/南3), 先砍最亏2仓, 不等逐个硬砍
     for plan_name, crash_line in (("beitianmen", 25), ("nantianmen", 3)):
@@ -708,6 +739,7 @@ def scan_once():
                         try: close(inst, meta["side"], abs(float(live_by_inst[inst]["pos"])))
                         except Exception as e: log({"action": "crash_de_risk_error", "inst": inst, "error": str(e)}); continue
                         register_hard_cut(st, inst, plan_name, meta["side"], "crash_de_risk_close")
+                        queue_pending_realized(st, inst, meta)
                         del st["positions"][inst]; st["peak_upl"].pop(inst,None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); live_by_inst.pop(inst, None)
                 break
     # 1) 管理已有仓位：硬砍 / 高点回落30%分批收袋（只管本程序开的仓，分账明确）
@@ -729,6 +761,7 @@ def scan_once():
                     log({"action": "hard_cut_error", "inst": inst, "error": str(e)}); continue
                 # S2.5释放槽位补别的币;被砍币同方向冷却(南5/北15分钟)不立刻重开
                 register_hard_cut(st, inst, meta["plan"], meta["side"], "hard_cut")
+                queue_pending_realized(st, inst, meta)
                 del st["positions"][inst]; st["peak_upl"].pop(inst,None)
                 st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
                 live_by_inst.pop(inst, None)
@@ -756,6 +789,7 @@ def scan_once():
                         close(inst, meta["side"], abs(float(p["pos"])))
                     except Exception as e:
                         log({"action": "weak_rotate_error", "inst": inst, "error": str(e)}); continue
+                    queue_pending_realized(st, inst, meta)
                     del st["positions"][inst]; st["peak_upl"].pop(inst,None)
                     st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
                     live_by_inst.pop(inst, None)
@@ -812,6 +846,7 @@ def scan_once():
                 try:
                     close(inst, side, pos)
                     register_hard_cut(st, inst, meta["plan"], side, "hard_cut")
+                    queue_pending_realized(st, inst, meta)
                     del st["positions"][inst]; st["peak_upl"].pop(inst,None)
                     st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
                     live_by_inst.pop(inst, None)
@@ -1016,7 +1051,8 @@ def scan_once():
                     st["positions"][plan["inst"]] = {"plan": plan_name, "side": plan["side"],
                                                       "margin_est": plan["margin_est"], "notional": plan["notional"],
                                                       "leverage": plan["leverage"], "tp": plan["tp"], "sl": plan["sl"],
-                                                      "opened_at": datetime.datetime.now().isoformat(timespec="seconds")}
+                                                      "price": plan["price"], "entry": plan["price"], "sz": plan["sz"],
+                                                      "opened_at": datetime.datetime.now().isoformat(timespec="seconds")}  # S3.10: 存开仓价/张数,漏报兜底才算得出
                 if not DRY: st["open_history"][plan_name].append(time.time()); st.setdefault("last_open_ts",{})[plan_name+":"+plan["inst"]]=time.time()
                 occupied.add(plan["inst"]); mine.append(plan["inst"]); slot += 1
             except Exception as e:

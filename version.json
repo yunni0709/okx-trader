@@ -1,5 +1,1 @@
-{
-  "version": "S3.9",
-  "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
-  "note": "漏报>=10轮同样兜底硬砍"
-}
+{"version": "S3.10", "notes": "S3.10 fix missing-position fallback dead code (store price/sz, never drop tracking without history, pending realized booking for hard-cut closes)", "download_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py"}

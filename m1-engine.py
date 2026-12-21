@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.21"
+ENGINE_VERSION = "M2-2.22"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,19 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.22输家冷却豁免绕过/近失败线满仓(06:34巡检:北LINK missing
+# 入账-22.6677登记loser_cooldown至06:54,73秒后cooldown_exempt强
+# 信号同币重开;南live63.05距失败线60仅3.05却5仓全空保证金占
+# 权益84%,SL同触估亏9.29可跌至55破线)。根源类:①豁免只挡
+# rotate输家(recent_rotate_loser),missing/pending入账输家走
+# hard_cut_history未挡,冷却不变量被开仓路径绕过;②失败线只有
+# 触线全平,触线前无降仓/停开梯度,越近线越满仓。不变量:输家
+# 冷却(hard_cut_history未到期)恒不豁免(冷却/4h双豁免+硬砍同向
+# 全挡,diag记loser_cooldown_no_exempt),任一入账路径亏损恒登记
+# hard_cut_history;失败线守卫分档(eq/fail<=1.10停开新仓/<=1.25
+# 最多2仓保证金x0.35门槛x2/<=1.50最多3仓x0.6门槛x1.5),存量
+# 总保证金超权益50%(caution75%)恒trim最差仓回帽,derisk/stop
+# 禁strong_add。存量不全平:触线全平仍归_enforce_fail_lines。
 # M2-2.20 BCH平仓canceled零成交(05:54巡检:2.19后四次强平
 # order_state=canceled/accFillSz=0/live56.5未动,retry60s无退避)。
 # 根源判断:net模式reduce-only额度=持仓量,pending algo保护单
@@ -493,6 +506,31 @@ def recent_rotate_loser(st, inst, now=None):
             and now < float(rec.get("until") or 0))
 
 
+def recent_loser_cooldown(st, inst, now=None):
+    """输家冷却未到期(hard_cut_history.until):missing/pending入账
+    亏损、硬砍、崩盘减仓、超时止损、轮动净亏全登记于此。M2-2.22
+    恒不享强信号豁免(LINK亏-22.67后73秒豁免重开);盈利轮动短
+    冷却不在此列,仍可豁免小仓防池被吃光。"""
+    now = now or time.time()
+    rec = (st.get("hard_cut_history") or {}).get(inst) or {}
+    return now < float(rec.get("until") or 0)
+
+def fail_line_guard_terms(equity, plan_name):
+    """失败线守卫分档:按eq/fail_line比。南60:<=66停开/<=75降仓
+    (2仓x0.35)/<=90谨慎(3仓x0.6);北300:330/375/450同理。
+    返回(mode,margin_factor,max_positions,score_mult,margin_cap_pct)。
+    margin_cap_pct=存量总保证金占权益上限,超限trim最差仓。"""
+    plan = PLANS[plan_name]
+    eq = float(equity or 0); fail = float(plan["fail_line"])
+    ratio = eq / fail if fail > 0 else 99.0
+    if ratio <= 1.10:
+        return ("stop", 0.0, 0, 99.0, 0.50)
+    if ratio <= 1.25:
+        return ("derisk", 0.35, 2, 2.0, 0.50)
+    if ratio <= 1.50:
+        return ("caution", 0.6, 3, 1.5, 0.75)
+    return ("normal", 1.0, int(plan["max_positions"]), 1.0, 9.99)
+
 def _register_rotate_cooldown(st, inst, plan, side=None,
                               reason="weak_rotate", now=None, pnl=None):
     now = now or time.time()
@@ -718,6 +756,15 @@ class SafeLedger(Ledger):
                     _cd = 1800 if item.get("plan") == "beitianmen" else 600
                     self.st["cooldown_until"][item["inst"]] = max(
                         float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + _cd)
+                    # M2-2.22输家登记全路径:already_counted旧版只写
+                    # cooldown_until不写hard_cut_history,豁免可绕过
+                    _rec0 = self.st.setdefault("hard_cut_history", {}).get(item["inst"], {})
+                    self.st["hard_cut_history"][item["inst"]] = {
+                        "streak": int(_rec0.get("streak", 0)) or 1,
+                        "last_ts": time.time(), "side": _rec0.get("side"),
+                        "plan": item.get("plan"),
+                        "until": max(float(_rec0.get("until") or 0),
+                                     time.time() + _cd)}
                 if item.get("reason") in ROTATE_REASONS:  # M2-2.14入账盈亏回写轮动史,输家不豁免
                     _register_rotate_cooldown(self.st, item["inst"],
                         item.get("plan"), None, item.get("reason"),
@@ -791,7 +838,8 @@ class SafeLedger(Ledger):
                     _streak = int(_rec.get("streak", 0)) + 1 if time.time() - float(_rec.get("last_ts", 0)) <= 4 * 3600 else 1
                     self.st["hard_cut_history"][item["inst"]] = {
                         "streak": _streak, "last_ts": time.time(),
-                        "side": _rec.get("side"), "until": time.time() + _cd}
+                        "side": _rec.get("side"), "plan": plan,
+                        "until": time.time() + _cd}
                     if _streak >= 2:
                         self.st["cooldown_until"][item["inst"]] = max(
                             float(self.st["cooldown_until"].get(item["inst"], 0)),
@@ -2208,7 +2256,8 @@ class Engine:
         if _live_sz <= 0:
             raise OkxError("51169", "no position to close", None)
         if sz >= _live_sz and (reason.startswith("pocket")
-                               or reason == "notional_cap_trim"):
+                               or reason in ("notional_cap_trim",
+                                             "fail_line_guard_trim")):
             # 落袋/trim量>=live余量=余仓已消失或口径全错,按51169
             # 全平对账,绝不把全平冒充落袋继续跟踪负余量
             raise OkxError("51169", "partial close sz >= live remaining", None)
@@ -2499,6 +2548,49 @@ class Engine:
                     self.register_hard_cut(inst, meta)
                     self.ledger.queue(inst, meta, est_pnl=upl)
                     self.drop_tracking(inst); live_by.pop(inst, None)
+        # M2-2.22失败线守卫存量降仓:近线总保证金超权益帽(derisk/
+        # stop50%/caution75%)trim浮盈率最差仓一笔/计划/轮,5分钟
+        # 重试防刷单;南63.05五仓保证金53.22(84%)SL同触破线即此。
+        # 不全平(触线全平归_enforce_fail_lines),隔离仓跳过(强平
+        # 路径收口),trim走partial_close对账全路径。
+        for _gp in ("nantianmen", "beitianmen"):
+            _geq = self.equity(_gp, live_by)[1]
+            _gmode, _gmf, _gmax, _gsm, _gcap = fail_line_guard_terms(_geq, _gp)
+            if _gmode == "normal":
+                continue
+            _rows = []
+            for _i, _m in self.st["positions"].items():
+                if _m["plan"] != _gp or _i not in live_by or _m.get("quarantine"):
+                    continue
+                _mg = float(live_by[_i].get("margin")
+                            or _m.get("margin_est") or 0)
+                if _mg > 0:
+                    _rows.append((float(live_by[_i].get("upl") or 0) / _mg,
+                                  _i, _mg))
+            _used = sum(r[2] for r in _rows)
+            _cap_m = _geq * _gcap
+            if not _rows or _used <= _cap_m:
+                continue
+            _rows.sort()
+            _ratio, _inst, _mg = _rows[0]
+            _meta = self.st["positions"][_inst]
+            if time.time() < float(_meta.get("guard_trim_retry_ts") or 0):
+                continue
+            _frac = min(0.5, (_used - _cap_m) / _mg)
+            if _frac < 0.1:
+                continue
+            _meta["guard_trim_retry_ts"] = time.time() + 300
+            _sz = abs(float(live_by[_inst].get("pos")
+                            or _meta.get("sz") or 0))
+            _upl = float(live_by[_inst].get("upl") or 0)
+            _ok = self.partial_close(_inst, _meta, _sz, _frac,
+                                     "fail_line_guard_trim", _upl)
+            self.log({"action": "fail_line_guard_trim", "inst": _inst,
+                      "plan": _gp, "mode": _gmode,
+                      "equity_live": round(_geq, 2),
+                      "margin_used": round(_used, 2),
+                      "margin_cap": round(_cap_m, 2),
+                      "trim_frac": round(_frac, 4), "ok": bool(_ok)})
         # 落袋 / 强势加仓 / 弱仓轮动
         for inst, meta in list(self.st["positions"].items()):
             p = live_by.get(inst)
@@ -2521,7 +2613,10 @@ class Engine:
                 margin, meta.get("leverage"), meta["plan"],
                 inst.split("-")[0], current_notional=p.get("notionalUsd")
                 or meta.get("notional"))
-            if (not self._is_blacklisted(inst) and self._spec_ok(inst, meta["plan"])  # M2-2.13加仓同过规格闸
+            _guard_mode = fail_line_guard_terms(
+                self.equity(meta["plan"], live_by)[1], meta["plan"])[0]
+            if (_guard_mode in ("normal", "caution")  # M2-2.22近失败线禁加仓放大敞口
+                    and not self._is_blacklisted(inst) and self._spec_ok(inst, meta["plan"])  # M2-2.13加仓同过规格闸
                     and margin >= 5 and upl > margin * 0.10 and mode == "strong"
                     and not self.st["add_done"].get(inst)
                     and _add_margin > 0):  # M2-2.14加后名义<=单仓帽,超帽截断/存量超帽不加
@@ -2812,7 +2907,7 @@ class Engine:
     # ---- 开仓决策 ----
     def equity(self, plan_name, live_by):
         plan = PLANS[plan_name]
-        realized_eq = plan["initial"] + self.st["realized"].get(plan_name, 0)
+        realized_eq = plan["initial"] + (self.st.get("realized") or {}).get(plan_name, 0)  # M2-2.22守卫每轮调equity,防御缺键
         live_upl = 0.0
         for inst, meta in self.st["positions"].items():
             if meta["plan"] != plan_name:
@@ -2896,13 +2991,23 @@ class Engine:
                 self.st["fail_line_log_ts"][plan_name]=time.time()
                 self.log({"action": "fail_line_hit", "plan": plan_name, "equity_live": round(eq_live, 2)})
             return
+        _guard = fail_line_guard_terms(eq_est, plan_name)  # M2-2.22近线梯度
+        if _guard[0] == "stop":
+            _last=float(self.st.setdefault("fail_line_guard_log_ts",{}).get(plan_name,0))
+            if time.time()-_last>=600:
+                self.st["fail_line_guard_log_ts"][plan_name]=time.time()
+                self.log({"action": "fail_line_guard_stop_open",
+                          "plan": plan_name, "equity_live": round(eq_live, 2),
+                          "fail_line": plan["fail_line"],
+                          "buffer": round(eq_est - plan["fail_line"], 2)})
+            return
         if eq_est >= plan["target"]:
             self.log({"action": "target_hit_stop_opening", "plan": plan_name})
             return
         if DEADLINE is not None and datetime.datetime.now() >= DEADLINE:
             self.log({"action": "deadline_stop_opening", "plan": plan_name}); return
         held = [i for i, m in self.st["positions"].items() if m["plan"] == plan_name]
-        slots = plan["max_positions"] - len(held)
+        slots = min(plan["max_positions"], _guard[2]) - len(held)  # M2-2.22近线仓数帽
         scan = self.scan_universe()
         # M2-2.6:tier2+空槽>=3扩候选池/免强信号二次确认/小仓部署
         _idle_scan_n, _waive_seen, _idle_margin_factor = fee_idle_terms(
@@ -2957,6 +3062,7 @@ class Engine:
         _eff_cap,_fee_mult,_fee_info=self.fee_throttle(plan_name,eq_est)
         min_score*= _fee_mult
         min_score=max(min_score,0.0025)  # M2-2.4弱信号地板:空槽/adapt放松不得低于中等线
+        min_score *= _guard[3]  # M2-2.22近线信号门槛抬高,弱信号不赌命
         cands = []
         _rej = {}  # M2-2.10逐币过滤原因diag
         # 候选必须用上面算出的动态 plan_coins（北扫盘top8/南固定池+机会币），
@@ -2991,17 +3097,22 @@ class Engine:
                 return
             # M2-2.12:4h上限移到取信号后判豁免(旧顺序强信号也穿不过);
             # 拉黑/pending/spec/held/reopen仍在信号前全挡,不豁免。
+            _loser_cd = recent_loser_cooldown(self.st, inst)  # M2-2.22
             _cap_exempt = (_cap_hit and coin_4h_cap_exempt(
                 sig["score"], slots, rec.get("streak", 0), plan_name)
-                and not recent_rotate_loser(self.st, inst))  # M2-2.14轮动输家不豁免
+                and not recent_rotate_loser(self.st, inst)
+                and not _loser_cd)  # 输家冷却恒不豁免(LINK-22.67后73秒重开)
             if _cap_hit and not _cap_exempt:
-                _rej[coin]="coin_4h_cap3"; continue
+                _rej[coin]="loser_cooldown_no_exempt" if _loser_cd else "coin_4h_cap3"; continue
             _cd_exempt = (_in_cd and strong_cooldown_exempt(
                 sig["score"], slots, rec.get("streak", 0), plan_name)
-                and not recent_rotate_loser(self.st, inst))  # M2-2.14 INJ入账-3.49后7分钟豁免重开
+                and not recent_rotate_loser(self.st, inst)
+                and not _loser_cd)
             if _in_cd and not _cd_exempt:
-                _rej[coin]="cooldown"; continue
-            if abs(sig["score"]) < min_score and not idle_strong_ok(sig["score"], slots, min_score):
+                _rej[coin]="loser_cooldown_no_exempt" if _loser_cd else "cooldown"; continue
+            if abs(sig["score"]) < min_score and not (
+                    idle_strong_ok(sig["score"], slots, min_score)
+                    and abs(sig["score"]) >= 0.006 * _guard[3]):  # M2-2.22近线闲置豁免同步抬门槛
                 _rej[coin]=f"score_{sig['score']:.5f}<min_{min_score:.5f}"; continue
             if plan_name == "nantianmen" and coin in MAJOR_COINS:
                 _held_major = sum(1 for _i, _m in self.st["positions"].items()
@@ -3021,8 +3132,8 @@ class Engine:
             if plan_name == "beitianmen" and (sig["vol_quote_20h"] < 5_000_000
                                               or sig["atr_pct"] > 0.02):
                 _rej[coin]="liquidity_or_atr"; continue    # 北小币流动性过滤
-            if (not _cd_exempt and time.time() < float(rec.get("until", 0))
-                    and rec.get("side") == sig["side"]):
+            if (time.time() < float(rec.get("until", 0))
+                    and rec.get("side") == sig["side"]):  # M2-2.22硬砍同向冷却豁免不得绕过
                 _rej[coin]="hard_cut_same_side_cooldown"; continue    # 硬砍同向冷却（反向可开）
             sig = dict(sig); sig["size_factor"] = 1.0
             if _cd_exempt or _cap_exempt:
@@ -3145,10 +3256,11 @@ class Engine:
             if _refill:
                 margin *= _refill_factor  # 补仓保证金打折,防触顶后报复性重仓
             margin *= _idle_margin_factor  # M2-2.6 tier2闲置小仓部署,单笔费减半
+            margin *= _guard[1]  # M2-2.22近失败线保证金降档(derisk x0.35/caution x0.6)
             sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
             margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
             # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
-            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * _refill_factor * _idle_margin_factor * float(sig.get("size_factor") or 1.0))  # M2-2.4下限随确信度缩放,弱信号不被下限顶成全仓;2.6 tier2闲置下限同步减半否则小仓被顶回
+            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * _refill_factor * _idle_margin_factor * _guard[1] * float(sig.get("size_factor") or 1.0))  # M2-2.22下限随守卫降档防顶回  # M2-2.4下限随确信度缩放,弱信号不被下限顶成全仓;2.6 tier2闲置下限同步减半否则小仓被顶回
             margin = min(margin, plan["max_margin"])
             if _major_caps:
                 margin = min(margin, _major_caps[1])  # 大币保证金<=25

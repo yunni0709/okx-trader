@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.25"
+ENGINE_VERSION = "M1-1.26"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -604,7 +604,10 @@ class Engine:
                     if not self.place_algo_protection(inst, meta):
                         self.close_position(inst, meta, "no_protection_abort")
                         self.drop_tracking(inst)
-                        self.log({"action": "open_aborted_no_protection", "inst": inst})
+                        # 保护单挂不上同币30分钟拉黑，防ARB式开仓中止循环白付手续费
+                        self.st["cooldown_until"][inst] = time.time() + 1800
+                        self.log({"action": "open_aborted_no_protection", "inst": inst,
+                                  "cooldown_s": 1800})
                         return False
                     self._record_open(plan_name, inst)
                     return True

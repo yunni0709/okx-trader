@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.31"
+ENGINE_VERSION = "M1-1.32"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -35,6 +35,12 @@ PLANS["beitianmen"].update(leverage=25, strong_leverage=25, max_margin=120,
     coins=["NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "WIF", "FIL", "AVAX"])
 PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
     add_cap=40, open_cap_hour=12, min_score=0.0008)
+# M1-1.32 全线亏损整改：同向封顶65%->50%防全空反弹齐跌；开仓上限北16->8南12->6降频省费；
+# 赢家放跑：先落袋门槛南10%->18%北12%->20%，回落线放宽(强0.6/0.4->0.45/0.3)，分批比例减小。
+for _pn in PLANS.values():
+    _pn["same_dir_cap"] = 0.50
+PLANS["beitianmen"].update(open_cap_hour=8, pocket_quarter_pct=0.20)
+PLANS["nantianmen"].update(open_cap_hour=6, pocket_quarter_pct=0.18)
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
 # 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
@@ -786,13 +792,13 @@ class Engine:
             # 高点回落分批落袋（强趋势放宽、弱趋势早落；保护失败时收紧）
             peak_min = max(plan["pocket_min_peak"], 10) if (mode == "strong"
                          and meta["plan"] == "beitianmen") else plan["pocket_min_peak"]
-            lines = {"strong": (0.6, 0.4), "normal": (0.7, 0.5), "weak": (0.8, 0.6)}[mode]
+            lines = {"strong": (0.45, 0.3), "normal": (0.55, 0.4), "weak": (0.75, 0.55)}[mode]
             if meta.get("protection_failed"):
                 lines = (0.85, 0.65)
             stage = int(self.st["take_stage"].get(inst) or 0)
             if (peak >= peak_min and stage < 2 and 0 < upl <= peak * lines[stage]
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
-                frac = 1 / 3 if stage == 0 else 0.5
+                frac = 0.25 if stage == 0 else 1 / 3
                 if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
                     self.st["take_stage"][inst] = stage + 1
                 continue

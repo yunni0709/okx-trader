@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.15"
+ENGINE_VERSION = "M2-2.16"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,19 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.16名义帽事前硬闸/偏离pending幂等(04:54巡检:南BCH空50x
+# 保证金19.58 sz56.5名义978.92,04:51落袋1/4 meta缩放至42.4/734.62,
+# 04:52 live仍56.5/978.65被偏离熔断全平+拉黑,双pending)。根源类:
+# ①名义帽只在sizing/事后校验,下单张数未按帽事前截断,任一路径
+# sizing口径漂移即越帽下单(BCH978<南普通帽1400本身未越帽,巡检
+# 700为BTC/ETH大币帽误套;但事前闸须全路径恒成立不靠sizing自觉);
+# ②partial_close下单即缩放meta,live未反映落袋时偏离熔断把"落袋
+# 未反映"误判新仓向上偏离(age<180s)全平;③落袋pending与全平
+# pending并存,est_pnl整仓口径,入账靠事后吸收防双记,非排队幂等。
+# 不变量:开仓/加仓张数下单前恒截断至名义<=帽(南1400/北3000/
+# 大币700);偏离abort只认live>意图上限(open+add累计)x1.2,落袋
+# 缩放不降意图上限;同一仓全平pending排队即吸收未入账落袋pending,
+# 全程只入账一次,重复queue幂等返回False不重复排队/日志。
 # M2-2.15超保证金亏损/存量超帽(04:34巡检:南NEAR 50x保证金16.04
 # 开仓1.8秒全平亏-17.09>保证金,SL2.172被close_avg2.195穿透,按名义802
 # 价差1.367%应亏~11.0与入账差6.1,费0.8089却与802往返吻合,开仓日志无
@@ -334,6 +347,18 @@ def notional_cap_for(plan_name, coin=None):
     plan = PLANS[plan_name]
     return float(plan["max_margin"]) * float(plan["leverage"])
 
+def open_sz_capped(margin, leverage, price, ct, lot, cap):
+    """开仓张数事前名义帽硬闸:期望sz=margin*lev/(price*ct),但恒
+    截断至名义<=cap(量化向下)。sizing口径漂移/杠杆档变化/价格
+    跳动都不得越帽下单。返回(sz,是否被帽截断)。"""
+    if min(float(margin or 0), float(leverage or 0),
+           float(price or 0), float(ct or 0), float(cap or 0)) <= 0:
+        return 0.0, False
+    want = float(margin) * float(leverage) / (float(price) * float(ct))
+    cap_sz = float(cap) / (float(price) * float(ct))
+    sz = quantize_sz(min(want, cap_sz), lot)
+    return sz, want > cap_sz + 1e-12
+
 def strong_add_terms(margin, leverage, plan_name, coin=None,
                      current_notional=None):
     """强势加仓量:期望+50%保证金,但加后保证金<=add_cap(大币25)
@@ -452,15 +477,30 @@ class SafeLedger(Ledger):
         if partial:
             # 落袋pending按本笔下单时刻去重:同仓多次落袋各排各的,
             # 绝不被同仓全平pending挡住,也不挡全平pending入队。
+            # M2-2.16:同仓已有全平pending时落袋pending不再排队——
+            # 全平history总额含落袋,另排=双pending双记风险。
+            if any(not q.get("partial") and q.get("inst") == inst
+                   and q.get("opened_at") == meta.get("opened_at")
+                   for q in self.st["pending_realized"]):
+                self.log({"action": "pocket_pending_absorbed_by_full_pending",
+                          "plan": meta.get("plan"), "inst": inst,
+                          "close_sz": close_sz, "realized_pnl": None,
+                          "amount_status": "已含全平待对账总额"})
+                return False
             if any(q.get("partial") and q.get("inst") == inst
                    and q.get("opened_at") == meta.get("opened_at")
                    and q.get("order_ts_ms") == extra.get("order_ts_ms")
                    for q in self.st["pending_realized"]):
-                return
+                return False
         elif any(not q.get("partial") and q.get("inst") == inst
                  and q.get("opened_at") == meta.get("opened_at")
                  for q in self.st["pending_realized"]):
-            return  # 同一仓只排一次全平 pending，防积压重复对账
+            return False  # 同一仓只排一次全平 pending，防积压重复对账
+        else:
+            # M2-2.16全平pending排队即吸收未入账落袋pending(BCH双
+            # pending):history总额含落袋,只入账一次;已入账落袋由
+            # pocket_booked扣减,不受影响。
+            self.drop_pocket_pendings(inst, meta.get("opened_at"))
         self.st["pending_realized"].append(
             {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
              "margin_est": meta.get("margin_est"), "notional": meta.get("notional"),
@@ -474,6 +514,7 @@ class SafeLedger(Ledger):
                   "inst": inst, "reason": reason, "partial": bool(partial),
                   "close_sz": close_sz, "est_pnl": est_pnl,
                   "realized_pnl": None, "amount_status": "待对账"})
+        return True
 
     def drop_pocket_pendings(self, inst, opened_at=None):
         """全平总额已入账时吸收未入账落袋pending:history realizedPnl
@@ -828,7 +869,8 @@ def fee_throttle_next(plan_name, cur_tier, changed_ts, fee_1h, equity, gross_1h,
         return cur,ratio,gross_ratio
     return cur-1,ratio,gross_ratio
 
-def deviation_action(age_s, live_sz, meta_sz, notional, expected, margin, max_margin):
+def deviation_action(age_s, live_sz, meta_sz, notional, expected, margin, max_margin,
+                     intended_sz=None, intended_notional=None):
     """M2-2.6名义偏离作用域(纯函数):02:24巡检2.5熔断误杀存量仓
     XRP(实际名义105/期望316)+SOL(23/201)——都是向下偏离(实际比
     意图小,部分落袋/TP部分成交/meta未同步),敞口更小不是爆仓风险,
@@ -839,9 +881,15 @@ def deviation_action(age_s, live_sz, meta_sz, notional, expected, margin, max_ma
     ③仅新开仓180s内向上偏离(sz/名义>意图120%或margin>上限1.5倍,
     LIT合约乘数类)才abort+拉黑。返回(action,why),action in
     ok/resync/abort。"""
-    up = bool((meta_sz and live_sz and live_sz > meta_sz*1.2)
-              or (expected and notional > expected*1.2)
-              or (max_margin and margin > max_margin*1.5))
+    # M2-2.16意图上限:落袋缩放meta后live未反映(BCH meta42.4/live56.5)
+    # 不是向上偏离,意图=open+add累计不随落袋下降。abort只认live超
+    # 意图x1.2;down仍按meta判(落袋反映后meta/live一致不误报)。
+    _isz = max(float(meta_sz or 0), float(intended_sz or 0))
+    _inot = max(float(expected or 0), float(intended_notional or 0))
+    up = bool((_isz and live_sz and live_sz > _isz*1.2)
+              or (_inot and notional > _inot*1.2)
+              or (max_margin and margin > max_margin*1.5
+                  and not intended_sz))
     down = bool((meta_sz and live_sz and live_sz < meta_sz*0.8)
                 or (expected and notional and notional < expected*0.8))
     if up and age_s is not None and age_s <= 180:
@@ -1150,7 +1198,7 @@ class Engine:
         except Exception:
             _px=0
         if _px>0:
-            _cap=1400 if plan_name=="nantianmen" else 3000
+            _cap=notional_cap_for(plan_name, coin) if plan_name else 3000  # M2-2.16大币700同帽
             if min_sz*ct*_px>_cap:
                 self.st.setdefault("spec_bad_until",{})[coin]=time.time()+24*3600
                 self.log({"action":"candidate_skip_spec_min_notional","inst":inst,
@@ -1266,6 +1314,8 @@ class Engine:
                 "margin_est": float(p.get("margin") or 0),
                 "notional": float(p.get("notionalUsd") or 0),
                 "leverage": int(float(p.get("lever") or PLANS[plan]["leverage"])),
+                "intended_sz": abs(float(p.get("pos") or 0)),
+                "intended_notional": float(p.get("notionalUsd") or 0),
                 "tp": 0, "sl": 0, "opened_at": now_iso(), "adopted": True,
                 "pos_id": p.get("posId")}
             self.log({"action": "orphan_adopted", "inst": inst, "plan": plan, "side": side})
@@ -1713,7 +1763,17 @@ class Engine:
         ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
         lot, min_sz, tick = float(spec["lotSz"]), float(spec["minSz"]), float(spec["tickSz"])
         price = self.mark_px(inst) or sig["price"]
-        sz = quantize_sz(margin * leverage / (price * ct), spec["lotSz"])
+        # M2-2.16下单前名义帽硬闸:张数恒截断至名义<=帽,不靠sizing
+        _cap_pre = notional_cap_for(plan_name, inst.split("-")[0])
+        sz, _capped_pre = open_sz_capped(margin, leverage, price, ct,
+                                         spec["lotSz"], _cap_pre)
+        if _capped_pre:
+            self.log({"action": "open_notional_capped_pre_trade",
+                      "plan": plan_name, "inst": inst, "sz": sz,
+                      "notional": round(sz * price * ct, 2),
+                      "notional_cap": _cap_pre,
+                      "margin_intended": round(float(margin), 4),
+                      "leverage": leverage})
         if sz < min_sz:
             return False
         plan = PLANS[plan_name]
@@ -1729,7 +1789,9 @@ class Engine:
                 "sz": round(sz, 8), "margin_est": round(sz * price * ct / leverage, 2),
                 "notional": round(sz * price * ct, 2), "leverage": leverage,
                 "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5), "leverage_tier_why": sig.get("leverage_tier_why"),
-                "ct_val": ct, "lot_sz": lot, "min_sz": min_sz}  # M2-2.15审计字段
+                "ct_val": ct, "lot_sz": lot, "min_sz": min_sz,
+                "intended_sz": round(sz, 8),
+                "intended_notional": round(sz * price * ct, 2)}  # M2-2.15审计/M2-2.16意图上限
         # 名义价值校验:实际名义须≈保证金x杠杆,偏离>25%或超单仓上限1.05倍拒单
         _cap = notional_cap_for(plan_name, inst.split("-")[0])
         if (abs(meta["notional"]-margin*leverage) > margin*leverage*0.25
@@ -1759,7 +1821,9 @@ class Engine:
                 if sz < min_sz:
                     return False
                 meta["sz"] = round(sz, 8)
+                meta["intended_sz"] = round(sz, 8)
                 meta["notional"] = round(sz * price * ct, 2)
+                meta["intended_notional"] = meta["notional"]
                 meta["margin_est"] = round(meta["notional"] / leverage, 2)
                 # 51004缩量后必须复查保证金下限：INJ上限仅约4张、缩完只剩0.06粉尘仓，
                 # 此前未复查导致粉尘仓反复开/清、污染开仓计数。低于下限直接放弃并冷却30分钟。
@@ -1920,9 +1984,16 @@ class Engine:
                     meta.get("opened_at") or "").timestamp()
             except Exception:
                 _age_s = None  # age未知按存量仓处理,只报警不abort
+            # 存量meta无intended(2.16前开仓):意图=meta+未入账落袋张数
+            _pocket_sz = sum(float(q.get("close_sz") or 0)
+                             for q in self.st.get("pending_realized") or []
+                             if q.get("partial") and q.get("inst") == inst
+                             and q.get("opened_at") == meta.get("opened_at"))
             _dev_act, _dev_why = deviation_action(
                 _age_s, _live_sz, _meta_sz, _notional, _exp, margin,
-                plan["max_margin"])
+                plan["max_margin"],
+                intended_sz=meta.get("intended_sz") or (_meta_sz + _pocket_sz),
+                intended_notional=meta.get("intended_notional"))
             if _dev_act == "abort":
                 # 仅新开仓180s内向上偏离(LIT合约乘数类)平仓+拉黑
                 try:
@@ -1932,7 +2003,10 @@ class Engine:
                 self._blacklist_coin(inst, "margin_deviation_abort")
                 self.log({"action":"margin_deviation_abort_blacklist","inst":inst,
                           "plan":meta["plan"],"notional":_notional,"expected":_exp,"margin":margin})
-                self.ledger.queue(inst, meta, est_pnl=upl, reason="margin_deviation_abort")
+                self.ledger.queue(inst, meta,
+                    est_pnl=round(upl - abs(_notional) * 0.0005, 4),
+                    reason="margin_deviation_abort",
+                    close_sz=abs(float(p["pos"])))  # M2-2.16余仓净估+全量close_sz,吸收落袋pending
                 self.drop_tracking(inst); live_by.pop(inst,None); continue
             if _dev_act == "resync":
                 # 存量/向下偏离:报警+meta以live为准重同步,不平仓不拉黑;
@@ -2071,9 +2145,14 @@ class Engine:
                         self.client.order(self.order_body(inst, meta["side"], add_sz,
                                                           plan_name=meta["plan"]))
                         meta["sz"] = round(sz + add_sz, 8)
+                        meta["intended_sz"] = round(
+                            max(float(meta.get("intended_sz") or 0), sz) + add_sz, 8)
                         meta["margin_est"] = round(margin + add_margin, 2)
                         meta["notional"] = round(_cur_notional
                                                  + add_sz * price * ct, 2)
+                        meta["intended_notional"] = round(max(
+                            float(meta.get("intended_notional") or 0),
+                            _cur_notional) + add_sz * price * ct, 2)
                         self.st["add_done"][inst] = True
                         # XRP strong_add fee/plan null:加仓费按增量名义
                         # 数量级校验,归属随仓位plan冻结
@@ -2219,6 +2298,12 @@ class Engine:
                  if q.get("partial") and q.get("reason") == "pocket_await_fill"]
         for item in items:
             if item not in self.st["pending_realized"]:
+                continue
+            # M2-2.16存量双pending:同仓全平pending在队时落袋不单独
+            # 入账,等全平总额吸收,防fills+history双记同一利润。
+            if any(not q.get("partial") and q.get("inst") == item["inst"]
+                   and q.get("opened_at") == item.get("opened_at")
+                   for q in self.st["pending_realized"]):
                 continue
             pnl = self._fetch_pocket_pnl(
                 item["inst"], item["plan"], item.get("opened_at"),
@@ -2671,9 +2756,7 @@ class Engine:
                 margin = min(margin, _major_caps[1])  # 大币保证金<=25
             # M2-2.3风险预算恒定:名义帽=max_margin*基准杠杆(南1400/北3000),
             # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大
-            _notional_cap = plan["max_margin"] * plan["leverage"]
-            if _major_caps:
-                _notional_cap = min(_notional_cap, _major_caps[2])  # 大币名义<=700
+            _notional_cap = notional_cap_for(plan_name, sig["inst"].split("-")[0])  # M2-2.16 sizing与下单同帽
             margin = min(margin, _notional_cap / lev)
             min_margin = 20 if plan_name == "beitianmen" else 5
             _mf_act, margin = margin_floor_terms(

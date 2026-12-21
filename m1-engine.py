@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.6"
+ENGINE_VERSION = "M1-1.7"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -32,9 +32,46 @@ SAME_COIN_COOLDOWN_S = 30
 # 51004张数上限过小的INJ/OP（缩量后只剩粉尘仓），换TON/WIF。
 PLANS["beitianmen"].update(leverage=25, strong_leverage=25, max_margin=120,
     add_cap=120, open_cap_hour=8, min_score=0.0008, risk_pct=0.02,
-    coins=["TON", "NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "WIF", "FIL", "AVAX"])
+    coins=["NEAR", "ENA", "LINK", "ARB", "SUI", "PEPE", "WIF", "FIL", "AVAX"])
 PLANS["nantianmen"].update(leverage=35, strong_leverage=35, max_margin=40,
     add_cap=40, open_cap_hour=6, min_score=0.0016)
+
+# M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
+# 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
+# 北仓候选=全市场560永续每15分钟扫一遍：成交额>3000万、价差<8bp、
+# 24h波动1.5%~25%（>25%妖币不碰）、剔南池与股票/杠杆代币，取前14。
+# 南仓机会槽：扫盘前3且|24h|>=4%的强趋势币可进南候选；南满仓时若
+# 最弱仓浮亏且持有>20分钟、机会信号强，轮动最弱仓腾位（同币同账户
+# 不能南北同持，归属按实际开仓计划记，北自动避开已持币）。
+STOCK_TOKENS = {"NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL",
+    "SOXL", "SOXS", "SNDK", "MU", "SKHYNIX", "COIN", "MSTR", "HOOD",
+    "PLTR", "AMD", "INTC", "NFLX", "BABA", "PDD", "NIO", "XPEV", "LI"}
+
+def rank_universe(tickers, exclude_coins):
+    rows = []
+    for inst, r in (tickers or {}).items():
+        if not inst.endswith("-USDT-SWAP"):
+            continue
+        coin = inst.split("-")[0]
+        if coin in exclude_coins or coin in STOCK_TOKENS:
+            continue
+        try:
+            last, op = float(r["last"]), float(r["open24h"])
+            vol = float(r["volCcy24h"]) * last
+            spread = (float(r["askPx"]) - float(r["bidPx"])) / last * 10000
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            continue
+        if last <= 0 or op <= 0 or vol < 30_000_000 or spread >= 8:
+            continue
+        chg = last / op - 1
+        if not 0.015 <= abs(chg) <= 0.25:
+            continue
+        import math
+        rows.append({"coin": coin, "chg24h": round(chg, 4),
+                     "vol_m": round(vol / 1e6, 1),
+                     "scan_score": round(abs(chg) * math.log10(vol / 1e6), 4)})
+    rows.sort(key=lambda x: -x["scan_score"])
+    return rows[:14]
 
 def _iso_ms(value):
     try:
@@ -157,6 +194,7 @@ class Engine:
         self.ledger = SafeLedger(self.st, self.log)
         self.market = MarketCache(client)
         self._sig_cache, self._inst_cache = {}, {}
+        self._scan_cache = (0, [])
         self.paused_open = False      # GUI: 暂停开仓
         self.close_only = False       # GUI: 只平仓模式
         self.running = False
@@ -178,6 +216,20 @@ class Engine:
     # ---- 行情（批量缓存）----
     def tickers(self):
         return self.market.tickers()
+    def scan_universe(self):
+        at, rows = self._scan_cache
+        if rows and time.time() - at < 900:
+            return rows
+        try:
+            rows = rank_universe(self.tickers(),
+                                 set(PLANS["nantianmen"]["coins"]))
+        except Exception as e:
+            self.errors.append({"stage": "scan", "error": str(e)[:120]})
+            return rows
+        if rows:
+            self._scan_cache = (time.time(), rows)
+            self.log({"action": "market_scan", "top": [r["coin"] for r in rows[:8]]})
+        return rows
     def mark_px(self, inst):
         return self.market.mark_px(inst)
 
@@ -639,7 +691,7 @@ class Engine:
                 if age_min >= 30 and margin and upl < margin * 0.02:
                     held = set(self.st["positions"])
                     stronger = False
-                    for coin in plan["coins"]:
+                    for coin in plan_coins:
                         cand = coin + "-USDT-SWAP"
                         if cand in held:
                             continue
@@ -710,6 +762,46 @@ class Engine:
         eq_live = realized_eq + live_upl
         return realized_eq, eq_live, eq_live
 
+    def _south_opportunity_rotate(self, live_by, opp_coins):
+        """南满仓+扫盘强趋势币：最弱仓浮亏且持有>20m、机会信号强则轮动腾位。"""
+        best = None
+        for coin in opp_coins:
+            inst = coin + "-USDT-SWAP"
+            if inst in self.st["positions"]:
+                continue
+            try:
+                sig = self.signal(inst)
+            except Exception:
+                continue
+            if abs(sig["score"]) >= 0.01 and (best is None
+                    or abs(sig["score"]) > abs(best["score"])):
+                best = sig
+        if not best:
+            return
+        weak = None
+        for inst, meta in self.st["positions"].items():
+            if meta["plan"] != "nantianmen" or inst not in live_by:
+                continue
+            upl = float(live_by[inst].get("upl") or 0)
+            try:
+                age = time.time() - datetime.datetime.fromisoformat(
+                    meta.get("opened_at") or "").timestamp()
+            except Exception:
+                age = 0
+            if upl < 0 and age > 1200 and (weak is None or upl < weak[1]):
+                weak = (inst, upl)
+        if weak:
+            inst = weak[0]
+            self.log({"action": "south_opportunity_rotate", "close": inst,
+                      "for_coin": best["inst"], "score": round(best["score"], 5)})
+            try:
+                self.close_position(inst, self.st["positions"][inst],
+                                    "south_opportunity_rotate")
+                self.confirm_closed(inst, self.st["positions"][inst],
+                                    "south_opportunity_rotate")
+            except Exception as e:
+                self.errors.append({"inst": inst, "error": str(e)[:120]})
+
     def open_new(self, live_by, deadline_ts):
         hour = datetime.datetime.now().hour
         for plan_name, plan in PLANS.items():
@@ -726,6 +818,18 @@ class Engine:
                 self.log({"action": "deadline_stop_opening", "plan": plan_name}); continue
             held = [i for i, m in self.st["positions"].items() if m["plan"] == plan_name]
             slots = plan["max_positions"] - len(held)
+            scan = self.scan_universe()
+            if plan_name == "beitianmen" and scan:
+                plan_coins = [r["coin"] for r in scan]
+            elif plan_name == "nantianmen":
+                opp = [r["coin"] for r in scan[:3] if abs(r["chg24h"]) >= 0.04]
+                plan_coins = list(plan["coins"]) + [c for c in opp
+                                                    if c not in plan["coins"]]
+                if slots <= 0 and opp:
+                    self._south_opportunity_rotate(live_by, opp)
+                    continue
+            else:
+                plan_coins = plan["coins"]
             if slots <= 0:
                 continue
             used = sum(float(m.get("margin_est") or 0)
@@ -852,7 +956,8 @@ class Engine:
                 "simulated": True, "dry_run": self.cfg.dry_run,
                 "live_positions": len(live), "tracked_positions": len(self.st["positions"]),
                 "pending_realized": len(self.st["pending_realized"]), "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,
-                "plans": plans, "errors": self.errors[-10:],
+                "plans": plans, "scan_top": self._scan_cache[1][:8],
+                "errors": self.errors[-10:],
                 "recent_actions": self.recent[-20:]}
         atomic_write_json(self.snapshot_path, snap)
         return snap

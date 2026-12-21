@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.34"
+ENGINE_VERSION = "M1-1.35"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -243,6 +243,13 @@ class Engine:
                                getattr(cfg, "update_check_seconds", 60))
 
     def log(self, obj):
+        # 每笔真实手续费同步进累计（入账行已单独计，防重复）
+        try:
+            if obj.get("fee") and obj.get("plan") and obj.get("action") != "pending_realized_booked":
+                fees = self.st.setdefault("fees", {})
+                fees[obj["plan"]] = round(fees.get(obj["plan"], 0) + abs(float(obj["fee"])), 4)
+        except Exception:
+            pass
         obj = {"ts": now_iso(), **obj}
         self.recent.append(obj); del self.recent[:-30]
         self.bus.emit("log", obj)

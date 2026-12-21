@@ -1,3 +1,4 @@
+# S2.7 南强仓加仓(用户2026-12-21授权):南盈利>保证金10%且5m强趋势每仓加50%(加完单仓≤60),亏损绝不补;北延长至今晚22:00冲2000不停开,南12:00后只平仓/风控。仅模拟。
 # S2.6 南部署修复(S2.5冷却致南只剩2仓):南硬砍同向冷却15->5分钟(旧state记录按last_ts+5分钟自动缩短,信号反转仍可提前),南池冷却币>=3时信号门槛0.0005->0.0002(>=5时->0.0001)放宽补仓;北冷却保持15分钟/震荡提门槛不变。仅模拟。
 # S2.5 防反复横跳(北FIL/PEPE/INJ硬砍重开教训):同币硬砍后同方向冷却15分钟,信号反转可提前;连续2次硬砍该币降仓50%;北震荡市(无强信号)门槛0.0003->0.0015。南发力保留,北稳。仅模拟。
 # S2.4 南仓发力(用户授权换币/加杠杆):南扩池SOL/DOGE/XRP/ADA/LTC/BCH/BTC/ETH/DOT与北零重叠,杠杆35/50,风险4%,部署120%,6仓,同向75%;北不变。仅模拟。
@@ -19,7 +20,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S2.6"
+VERSION = "S2.7"
 
 DEFAULTS = {
     "simulated": True,
@@ -87,7 +88,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.6"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.7"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -601,7 +602,7 @@ def scan_once():
             except Exception as e:
                 log({"action": "realized_lookup_error", "inst": inst, "error": str(e)})
             st["cooldown_until"].pop(inst, None)  # S2.5: 普通平仓零冷却滚动;硬砍币走hard_cut_history同向冷却(南5/北15分钟)
-            del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
+            del st["positions"][inst]; st["peak_upl"].pop(inst, None); st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None); st.get("add_done",{}).pop(inst,None); st.get("pocket_done",{}).pop(inst,None)  # S2.7平仓清加仓/落袋标记,重开可再触发
 
     # S2.1急跌快速硬砍预检: 先把所有仓硬砍查完再做轮动/趋势等慢调用, 防FIL式单笔-61远超硬砍线
     for inst, meta in list(st["positions"].items()):
@@ -657,10 +658,10 @@ def scan_once():
                 st.get("take_stage",{}).pop(inst,None); st.get("breakeven_done",{}).pop(inst,None)
                 live_by_inst.pop(inst, None)
             continue
-        # S2.0北仓破局: 弱仓轮动/强仓加仓(南不变)
-        if meta["plan"] == "beitianmen" and not DRY:
+        # S2.0北弱仓轮动; S2.7南北强仓加仓(南用户授权,盈利强趋势加50%)
+        if not DRY:
             age = _age_min(meta)
-            if age >= 30 and margin and upl < margin * 0.02:
+            if meta["plan"] == "beitianmen" and age >= 30 and margin and upl < margin * 0.02:
                 stronger = None
                 for coin in CFG["plans"]["beitianmen"]["coins"]:
                     ci = f"{coin}-USDT-SWAP"
@@ -685,11 +686,12 @@ def scan_once():
                     live_by_inst.pop(inst, None)
                     continue  # 槽位释放, 同轮开仓环节补强信号
             tmode0, tmom0 = trend_mode(inst, meta["side"])
-            if should_add(upl, margin, tmode0, st.setdefault("add_done",{}).get(inst)) and margin * 1.5 <= 200:  # S2.1加仓后单仓保证金不超200
+            add_cap = 200 if meta["plan"]=="beitianmen" else 60
+            if should_add(upl, margin, tmode0, st.setdefault("add_done",{}).get(inst)) and margin * 1.5 <= add_cap:  # 加仓后单仓保证金北≤200/南≤60
                 try:
                     sig0 = signal(inst); sig0["side"] = meta["side"]
                     add_margin = round(margin * 0.5, 4)
-                    aplan = plan_open(sig0, add_margin, meta.get("leverage") or 35, "beitianmen")
+                    aplan = plan_open(sig0, add_margin, meta.get("leverage") or 35, meta["plan"])
                     if aplan:
                         set_leverage_with_fallback(inst, aplan["leverage"], meta["side"])
                         place_with_retry(aplan)
@@ -697,7 +699,7 @@ def scan_once():
                         meta["notional"] = round(meta.get("notional", 0) + aplan["notional"], 4)
                         st["add_done"][inst] = True
                         st.setdefault("pocket_done",{}).pop(inst, None)
-                        log({"action": "strong_add_50pct", "plan": "beitianmen", "inst": inst,
+                        log({"action": "strong_add_50pct", "plan": meta["plan"], "inst": inst,
                              "upl": round(upl,4), "margin_before": round(margin,4),
                              "add_margin": aplan["margin_est"], "add_sz": aplan["sz"],
                              "trend_mode": tmode0, "trend_mom_5m": tmom0})
@@ -771,7 +773,8 @@ def scan_once():
             # S1.4达标保利润: 停开新仓, 只靠落袋/硬砍/止盈止损管理已有仓
             log({"action": "target_hit_stop_opening", "plan": plan_name, "equity_est": round(equity_now, 2), "target": pc["target"]})
             continue
-        if datetime.datetime.now() >= datetime.datetime(2026, 12, 21, 12, 0):
+        _deadline = datetime.datetime(2026, 12, 21, 22, 0) if plan_name == "beitianmen" else datetime.datetime(2026, 12, 21, 12, 0)  # S2.7北延长今晚22点冲2000,南12点结算
+        if datetime.datetime.now() >= _deadline:
             log({"action": "sprint_deadline_passed_stop_opening", "plan": plan_name, "equity_est": round(equity_now, 2)})
             continue
         mine = [i for i, m in st["positions"].items() if m["plan"] == plan_name]
@@ -941,13 +944,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.6"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.7"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.6"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.7"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

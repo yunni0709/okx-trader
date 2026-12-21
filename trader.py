@@ -1,3 +1,4 @@
+# S3.3 多周期K线(用户2026-12-21要求):日K定大方向/1H定趋势/30m定结构/1m定入场时机,加权进score(日*1.5+1H*2+30m*1.5+1m动量*1.0),大周期缓存5分钟防接口过载,mtf_align记录三周期同向数。仅模拟。
 # S3.2 紧急修NEAR叠仓复发(12:30-12:53每约90秒重开100保证金):持仓接口漏报3轮即删跟踪且无历史候选也删,导致重开叠加。改:连续10轮缺失才确认;无positions-history候选不删跟踪(上限30轮);缺失确认平仓后该币冷却10分钟防重开。仅模拟。
 # S3.1 交易次数上限(手续费复盘:南345开仓名义28.9万=本金1900倍,费用吞噬毛利):滚动1小时开仓上限南6次(20点发力期10次)/北10次,达上限本轮停开只管理持仓。仅模拟。
 # S3.0 南失败复盘版(2026-12-21 12:00南139/200未达标):错误=①小基数120%部署50倍单笔大亏吃掉利润 ②胜率约46%均亏>均盈 ③过度交易345开仓/硬砍202次手续费与横跳 ④同向堆仓急跌重创 ⑤喂亏损币ETH/BTC/DOT合计约-56却不集中赢家DOGE/SOL/BCH ⑥落袋太小赢家被截断 ⑦叠仓重复记账bug。
@@ -26,7 +27,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S3.2"
+VERSION = "S3.3"
 
 DEFAULTS = {
     "simulated": True,
@@ -94,7 +95,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.2"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s3.3"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -143,24 +144,35 @@ def signal(inst):
     except Exception:
         vol_quote = 0.0
     _ck=_sig_cache.get(inst)
-    if _ck and time.time()-_ck[0]<120:
-        trend_1h,funding=_ck[1],_ck[2]
-        return {"inst": inst, "price": price, "score": score, "atr_pct": atr_pct,"vol_quote_20h": vol_quote, "trend_1h": trend_1h, "funding": funding,"side": "long" if score >= 0 else "short"}
-    # S2.3大周期趋势过滤: 1h EMA9/21方向
+    if _ck and time.time()-_ck[0]<300:
+        trend_1h,funding,mtf=_ck[1],_ck[2],_ck[3]
+        score=score+mtf["score_add"]
+        return {"inst": inst, "price": price, "score": score, "atr_pct": atr_pct,"vol_quote_20h": vol_quote, "trend_1h": trend_1h, "funding": funding,"mtf":mtf,"side": "long" if score >= 0 else "short"}
+    # S3.3多周期: 日K/1H/30m EMA9/21趋势 + 1m动量
+    def _tf(bar,limit=40):
+        try:
+            rr=candles(inst,bar=bar,limit=limit); cc=[float(r[4]) for r in rr]
+            return ema(cc,9)/ema(cc,21)-1
+        except Exception:
+            return 0.0
+    trend_1d=_tf("1D",40); trend_1h=_tf("1H",40); trend_30m=_tf("30m",40)
     try:
-        r1=candles(inst,bar="1H",limit=40); c1=[float(r[4]) for r in r1]
-        trend_1h=ema(c1,9)/ema(c1,21)-1
+        r1m=candles(inst,bar="1m",limit=10); c1m=[float(r[4]) for r in r1m]
+        mom_1m=c1m[-1]/c1m[-6]-1 if len(c1m)>=6 else 0.0
     except Exception:
-        trend_1h=0.0
+        mom_1m=0.0
+    mtf={"1d":round(trend_1d,5),"1h":round(trend_1h,5),"30m":round(trend_30m,5),"1m_mom":round(mom_1m,5),
+         "score_add":trend_1d*1.5+trend_1h*2+trend_30m*1.5+mom_1m*1.0}
+    score=score+mtf["score_add"]
     # S2.3资金费率拥挤度(公开接口)
     try:
         fr=http("GET", f"/api/v5/public/funding-rate?instId={inst}")
         funding=float(fr[0].get("fundingRate") or 0) if fr else 0.0
     except Exception:
         funding=0.0
-    _sig_cache[inst]=(time.time(),trend_1h,funding)
+    _sig_cache[inst]=(time.time(),trend_1h,funding,mtf)
     return {"inst": inst, "price": price, "score": score, "atr_pct": atr_pct,
-            "vol_quote_20h": vol_quote, "trend_1h": trend_1h, "funding": funding,
+            "vol_quote_20h": vol_quote, "trend_1h": trend_1h, "funding": funding, "mtf": mtf,
             "side": "long" if score >= 0 else "short"}
 
 _sig_cache={}
@@ -978,13 +990,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.2"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.3"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.2"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s3.3"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.14"
+ENGINE_VERSION = "M2-2.15"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,15 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.15超保证金亏损/存量超帽(04:34巡检:南NEAR 50x保证金16.04
+# 开仓1.8秒全平亏-17.09>保证金,SL2.172被close_avg2.195穿透,按名义802
+# 价差1.367%应亏~11.0与入账差6.1,费0.8089却与802往返吻合,开仓日志无
+# sz/名义/ctVal无法审计;北BNB strong_add名义4008>3000帽,发生在04:28
+# 早于2.14生效04:32,非2.14失效,但存量超帽无收口)。根源类:杠杆档不看
+# ATR绝对值(SL距0.25/50=0.5%<1ATR0.61%,噪声即穿SL)、保护单触发价类型
+# 未定、名义帽只拦增量不收存量。不变量:ATR>=0.6%杠杆封顶中档(南20/北10)
+# >=0.4%封次高档;TP/SL恒mark价触发;开仓行恒带sz/名义/ctVal;单仓亏损
+# >保证金恒报警+该币24h规格冷却待核;存量名义>帽x1.02恒trim回帽内。
 # M2-2.14加仓名义帽/小保证金收口/轮动估盈校准(04:24巡检:AAVE
 # strong_add后名义3392>北帽3000;南ETH margin4.19<5同额跳过21次;
 # INJ weak_rotate估盈+0.4418入账-3.487后cooldown_exempt重开)。
@@ -344,6 +353,45 @@ def strong_add_terms(margin, leverage, plan_name, coin=None,
     add = max(0.0, min(desired, room))
     return round(add, 4), add < desired - 1e-9
 
+def strong_add_sz(add_margin, leverage, price, ct, lot, current_notional, cap):
+    """加仓张数终闸:按实际下单价复核,加后名义<=帽。terms算量与
+    下单间价格可动,旧版只按保证金算sz,价涨后名义可越帽。"""
+    if min(add_margin, leverage, price, ct) <= 0:
+        return 0.0
+    room_notional = float(cap) - float(current_notional or 0)
+    if room_notional <= 0:
+        return 0.0
+    want = min(float(add_margin) * float(leverage), room_notional)
+    return quantize_sz(want / (float(price) * float(ct)), lot)
+
+def notional_trim_frac(notional, cap):
+    """存量超帽trim比例:名义>帽x1.02才动(价涨2%内不折腾),
+    trim到帽内。BNB 4008/3000 -> 平25.1%回3000。"""
+    notional = float(notional or 0); cap = float(cap or 0)
+    if cap <= 0 or notional <= cap * 1.02:
+        return 0.0
+    return round(1 - cap / notional, 6)
+
+def loss_exceeds_margin_audit(pnl, margin, open_avg=None, close_avg=None, fee=None):
+    """单仓亏损>保证金审计(NEAR -17.09 vs 保证金16.04):隔离仓
+    理论上不应发生,发生即名义/张数/滑点有一项与意图不符。
+    给出价差隐含名义与手续费隐含名义对照,供判根源;不改账。"""
+    pnl = float(pnl or 0); margin = float(margin or 0)
+    if margin <= 0 or pnl >= -margin:
+        return None
+    out = {"pnl": round(pnl, 4), "margin_est": round(margin, 4),
+           "loss_over_margin": round(-pnl / margin, 4)}
+    try:
+        o, c = float(open_avg or 0), float(close_avg or 0)
+        if o > 0 and c > 0 and c != o:
+            out["price_move_pct"] = round(abs(c / o - 1), 6)
+            out["implied_notional_by_pnl"] = round(abs(pnl) / abs(c / o - 1), 2)
+    except (TypeError, ValueError):
+        pass
+    if fee:
+        out["implied_notional_by_fee"] = round(abs(float(fee)) / 0.001, 2)
+    return out
+
 def margin_floor_terms(margin, min_margin, leverage, notional_cap,
                        budget_left=None, margin_cap=None):
     """小保证金收口:近线(>=下限一半)且抬到下限不破名义帽/预算/
@@ -415,6 +463,8 @@ class SafeLedger(Ledger):
             return  # 同一仓只排一次全平 pending，防积压重复对账
         self.st["pending_realized"].append(
             {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
+             "margin_est": meta.get("margin_est"), "notional": meta.get("notional"),
+             "leverage": meta.get("leverage"),
              "queued_at": now_iso(), "est_pnl": est_pnl, "attempts": 0,
              "pos_id": meta.get("pos_id"), "reason": reason,
              "close_sz": close_sz, "partial": bool(partial), **extra})
@@ -542,6 +592,14 @@ class SafeLedger(Ledger):
                           "funding_fee": round(float(h0.get("fundingFee") or 0), 4),
                           "posId": h0.get("posId"), "match": "full_close_history",
                           "fee_added_to_cum": _fee_added})
+                _audit = loss_exceeds_margin_audit(pnl_total, item.get("margin_est"),
+                    h0.get("openAvgPx"), h0.get("closeAvgPx"), h0.get("fee"))
+                if _audit:  # M2-2.15同missing路径:报警+24h规格冷却待核
+                    self.st.setdefault("spec_bad_until", {})[item["inst"].split("-")[0]] = time.time() + 24 * 3600
+                    self.st["cooldown_until"][item["inst"]] = max(
+                        float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + 24 * 3600)
+                    self.log({"action": "loss_exceeds_margin_alarm", "inst": item["inst"],
+                              "plan": plan, "spec_cooldown_h": 24, **_audit})
                 if pnl_total < 0:  # M2-2.2 pending亏损入账同样登记冷却,全路径一致
                     _cd = 1800 if plan == "beitianmen" else 600
                     self.st["cooldown_until"][item["inst"]] = max(
@@ -626,6 +684,10 @@ def leverage_tier(plan_name, sig):
     else: idx, why = 0, "弱信号score<0.0025"
     if atr > 0.02: idx = max(0, idx-2); why += ";ATR>2%降两档"
     elif atr > 0.012: idx = max(0, idx-1); why += ";ATR>1.2%降一档"
+    # M2-2.15 NEAR atr0.61%强信号50x,SL距0.5%<1ATR噪声穿透1.8秒全平
+    # 亏超保证金。ATR绝对值封顶:>=0.6%中档(南20/北10),>=0.4%次高档。
+    if atr >= 0.006: idx = min(idx, 1); why += ";ATR>=0.6%杠杆封中档"
+    elif atr >= 0.004: idx = min(idx, 2); why += ";ATR>=0.4%杠杆封次高档"
     return tiers[idx], f"{why};atr={atr:.4f}"
 
 
@@ -1434,6 +1496,8 @@ class Engine:
                           "fee": round(abs(float(h0.get("fee") or 0)),4),
                           "fee_source": "real", "fee_counted_elsewhere": True,
                           "amount_status": "已入账金额回传"})
+            self._audit_loss_exceeds_margin(inst, meta["plan"],
+                float(h0.get("realizedPnl") or 0), meta.get("margin_est"), h0)
             # M2-2.2 亏损入账登记输家冷却/连亏拉黑,禁止巨亏71秒同币同向重开(NEAR)
             _pnl = float(h0.get("realizedPnl") or 0)
             if _pnl < 0:
@@ -1445,6 +1509,21 @@ class Engine:
                 self.st["cooldown_until"][inst] = max(
                     float(self.st["cooldown_until"].get(inst, 0)), time.time() + 30)
             self.drop_tracking(inst)
+
+    def _audit_loss_exceeds_margin(self, inst, plan, pnl, margin, h):
+        """M2-2.15亏损>保证金恒报警+24h规格冷却待核,不改账不估算。"""
+        audit = loss_exceeds_margin_audit(
+            pnl, margin, (h or {}).get("openAvgPx"),
+            (h or {}).get("closeAvgPx"), (h or {}).get("fee"))
+        if not audit:
+            return None
+        coin = inst.split("-")[0]
+        self.st.setdefault("spec_bad_until", {})[coin] = time.time() + 24 * 3600
+        self.st["cooldown_until"][inst] = max(
+            float(self.st["cooldown_until"].get(inst, 0)), time.time() + 24 * 3600)
+        self.log({"action": "loss_exceeds_margin_alarm", "inst": inst,
+                  "plan": plan, "spec_cooldown_h": 24, **audit})
+        return audit
 
     def confirm_closed(self, inst, meta, reason, est_pnl=None):
         try:
@@ -1569,6 +1648,7 @@ class Engine:
                 "reduceOnly": "true",
                 "tpTriggerPx": fmt(meta["tp"], tick), "tpOrdPx": "-1",
                 "slTriggerPx": fmt(meta["sl"], tick), "slOrdPx": "-1",
+                "tpTriggerPxType": "mark", "slTriggerPxType": "mark",
                 "algoClOrdId": cl_ord_id(meta["plan"], inst, meta["side"] + "_algo")}
         if self.client.pos_mode() == "long_short_mode":
             body["posSide"] = meta["side"]
@@ -1642,11 +1722,14 @@ class Engine:
         tp, sl = rebuild_tp_sl(side, price, tp_pct, sl_pct, tick)
         attach = {"attachAlgoClOrdId": cl_ord_id(plan_name, inst, side + "_tpsl"),
                   "tpTriggerPx": fmt(tp, tick), "tpOrdPx": "-1",
-                  "slTriggerPx": fmt(sl, tick), "slOrdPx": "-1"}
+                  "slTriggerPx": fmt(sl, tick), "slOrdPx": "-1",
+                  # M2-2.15恒mark价触发:默认last价尖峰可穿SL远超触发价成交
+                  "tpTriggerPxType": "mark", "slTriggerPxType": "mark"}
         meta = {"plan": plan_name, "side": side, "price": price, "entry": price,
                 "sz": round(sz, 8), "margin_est": round(sz * price * ct / leverage, 2),
                 "notional": round(sz * price * ct, 2), "leverage": leverage,
-                "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5), "leverage_tier_why": sig.get("leverage_tier_why")}
+                "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5), "leverage_tier_why": sig.get("leverage_tier_why"),
+                "ct_val": ct, "lot_sz": lot, "min_sz": min_sz}  # M2-2.15审计字段
         # 名义价值校验:实际名义须≈保证金x杠杆,偏离>25%或超单仓上限1.05倍拒单
         _cap = notional_cap_for(plan_name, inst.split("-")[0])
         if (abs(meta["notional"]-margin*leverage) > margin*leverage*0.25
@@ -1732,6 +1815,8 @@ class Engine:
             side="buy" if side == "long" else "sell", since_ms=order_ts)
         _row = {"action": "open", "plan": plan_name, "inst": inst, "side": side,
                 "margin_est": meta["margin_est"], "leverage": leverage,
+                "sz": meta.get("sz"), "notional": meta.get("notional"),
+                "ct_val": meta.get("ct_val"), "entry_price": meta.get("price"),
                 "leverage_tier_why": sig.get("leverage_tier_why"), "tp": tp, "sl": sl,
                 "score": round(float(sig.get("score") or 0), 5), "mtf": sig.get("mtf"),
                 "gate_why": sig.get("gate_why"), "fee": _fee, "fee_source": _src}
@@ -1859,6 +1944,23 @@ class Engine:
                 if _live_sz: meta["sz"] = _live_sz
                 if _notional: meta["notional"] = _notional
                 if margin: meta["margin_est"] = margin
+            # M2-2.15存量超帽收口:BNB加仓后名义4008>3000(加仓在2.14
+            # 生效前),名义帽只拦增量不收存量=敞口长期越帽。trim回帽内,
+            # 失败5分钟后重试防刷单;trim走partial_close落袋对账全路径。
+            _trim_frac = notional_trim_frac(
+                max(_notional, margin * float(meta.get("leverage") or 0)),
+                notional_cap_for(meta["plan"], inst.split("-")[0]))
+            if _trim_frac and time.time() >= float(meta.get("trim_retry_ts") or 0):
+                meta["trim_retry_ts"] = time.time() + 300
+                if _notional: meta["notional"] = _notional
+                if margin: meta["margin_est"] = margin
+                _ok = self.partial_close(inst, meta, _live_sz, _trim_frac,
+                                         "notional_cap_trim", upl)
+                self.log({"action": "notional_cap_trim", "inst": inst,
+                          "plan": meta["plan"], "notional_before": _notional,
+                          "notional_cap": notional_cap_for(meta["plan"], inst.split("-")[0]),
+                          "trim_frac": _trim_frac, "ok": bool(_ok)})
+                continue
             if 0 < margin < 1.0:
                 # 粉尘仓（如 INJ 保证金0.057）占仓位无贡献，清掉释放槽位
                 try:
@@ -1957,8 +2059,12 @@ class Engine:
                 price = self.mark_px(inst) or meta["price"]
                 spec = self.instrument(inst)
                 ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
-                add_sz = quantize_sz(add_margin * meta["leverage"] / (price * ct),
-                                     spec["lotSz"])
+                _cur_notional = max(float(p.get("notionalUsd") or 0),
+                                    float(meta.get("notional") or 0),
+                                    margin * float(meta["leverage"]))
+                add_sz = strong_add_sz(add_margin, meta["leverage"], price, ct,
+                    spec["lotSz"], _cur_notional,
+                    notional_cap_for(meta["plan"], inst.split("-")[0]))
                 if add_sz >= float(spec.get("minSz") or 0) and add_sz > 0:
                     try:
                         _add_ts = int(time.time() * 1000)
@@ -1966,7 +2072,7 @@ class Engine:
                                                           plan_name=meta["plan"]))
                         meta["sz"] = round(sz + add_sz, 8)
                         meta["margin_est"] = round(margin + add_margin, 2)
-                        meta["notional"] = round(float(meta.get("notional") or 0)
+                        meta["notional"] = round(_cur_notional
                                                  + add_sz * price * ct, 2)
                         self.st["add_done"][inst] = True
                         # XRP strong_add fee/plan null:加仓费按增量名义

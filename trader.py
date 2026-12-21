@@ -1,3 +1,4 @@
+# S2.9 南延续(用户2026-12-21 12:26拍板今晚22:00前继续冲200,南北同截止22:00);修TP/SL拒单51052/51053:按标记价校验方向并放宽最小距离TP0.6%/SL0.45%,拒单自动重算重试。仅模拟。
 # S2.8 紧急修复持仓接口漏报叠仓+重复记账(2026-12-21 10:50北虚增875假达标停开/南BCH叠仓):平仓须连续3轮缺失才确认,已实现按posId去重且uTime>开仓时间,开仓前复查该币实际持仓;一次性校正已实现回10:44可核实口径(南-10.47/北267.52),10:44后至升级前重复记账窗口剔除待对账。仅模拟。
 # S2.7 南强仓加仓(用户2026-12-21授权):南盈利>保证金10%且5m强趋势每仓加50%(加完单仓≤60),亏损绝不补;北延长至今晚22:00冲2000不停开,南12:00后只平仓/风控。仅模拟。
 # S2.6 南部署修复(S2.5冷却致南只剩2仓):南硬砍同向冷却15->5分钟(旧state记录按last_ts+5分钟自动缩短,信号反转仍可提前),南池冷却币>=3时信号门槛0.0005->0.0002(>=5时->0.0001)放宽补仓;北冷却保持15分钟/震荡提门槛不变。仅模拟。
@@ -21,7 +22,7 @@ SNAPSHOT_PATH = os.path.join(HERE, "snapshot.json")
 RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
-VERSION = "S2.8"
+VERSION = "S2.9"
 
 DEFAULTS = {
     "simulated": True,
@@ -89,7 +90,7 @@ def log(obj):
 
 def http(method, path, body=None, private=False):
     data = json.dumps(body) if body is not None else ""
-    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.8"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 okx-trader-s2.9"}
     if private:
         if not KEYS_OK:
             raise RuntimeError("config.json 三件套未填")
@@ -281,20 +282,20 @@ def validate_tp_sl(plan):
     """S1.6修51050/51053: 下单前取最新价校验TP/SL方向, 价格已穿越则按原距离比例修正"""
     try:
         rows=http("GET", f"/api/v5/market/ticker?instId={plan['inst']}")
-        last=float(rows[0]["last"]) if rows else plan["price"]
+        last=float(rows[0].get("markPx") or rows[0]["last"]) if rows else plan["price"]  # S2.9按标记价校验,防51052
     except Exception:
         last=plan["price"]
     tick=plan["tick"]; base=plan["price"] if plan.get("price") else last
     tp_pct=abs(plan["tp"]-base)/base; sl_pct=abs(plan["sl"]-base)/base
-    tp_pct=max(tp_pct,0.0045); sl_pct=max(sl_pct,0.0035)
+    tp_pct=max(tp_pct,0.006); sl_pct=max(sl_pct,0.0045)
     if plan["side"]=="long":
-        if not (plan["tp"]>last and plan["sl"]<last):
+        if True:  # S2.9每次按标记价重建
             old=(plan["tp"],plan["sl"])
             plan["tp"]=round(round_step(last*(1+tp_pct),tick),10)
             plan["sl"]=round(round_step(last*(1-sl_pct),tick),10)
             log({"action":"tp_sl_fixed","inst":plan["inst"],"side":"long","last":last,"old_tp":old[0],"old_sl":old[1],"tp":plan["tp"],"sl":plan["sl"]})
     else:
-        if not (plan["tp"]<last and plan["sl"]>last):
+        if True:  # S2.9每次按标记价重建
             old=(plan["tp"],plan["sl"])
             plan["tp"]=round(round_step(last*(1-tp_pct),tick),10)
             plan["sl"]=round(round_step(last*(1+sl_pct),tick),10)
@@ -320,7 +321,7 @@ def place_with_retry(plan):
         return place(plan)
     except Exception as e:
         msg = str(e)
-        if "51050" in msg or "51053" in msg:
+        if any(c in msg for c in ("51050","51052","51053")):
             log({"action":"tp_sl_retry","inst":plan["inst"],"error":msg[:200]})
             plan["price"]=0  # 强制按最新价重算TP/SL
             # 用当前tp/sl距离比例重建: validate内部base为0时用last
@@ -792,7 +793,7 @@ def scan_once():
             # S1.4达标保利润: 停开新仓, 只靠落袋/硬砍/止盈止损管理已有仓
             log({"action": "target_hit_stop_opening", "plan": plan_name, "equity_est": round(equity_now, 2), "target": pc["target"]})
             continue
-        _deadline = datetime.datetime(2026, 12, 21, 22, 0) if plan_name == "beitianmen" else datetime.datetime(2026, 12, 21, 12, 0)  # S2.7北延长今晚22点冲2000,南12点结算
+        _deadline = datetime.datetime(2026, 12, 21, 22, 0)  # S2.9南北同截止今晚22点:北冲2000/南延续冲200
         if datetime.datetime.now() >= _deadline:
             log({"action": "sprint_deadline_passed_stop_opening", "plan": plan_name, "equity_est": round(equity_now, 2)})
             continue
@@ -963,13 +964,13 @@ def check_update():
         log({"action": "update_skip", "reason": "update_url 必须是 https"})
         return
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.8"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.9"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             meta = json.load(resp)
         new_ver, trader_url = str(meta.get("version") or ""), str(meta.get("trader_url") or "")
         if not new_ver or new_ver == VERSION or not trader_url.startswith("https://"):
             return
-        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.8"})
+        req = urllib.request.Request(trader_url, headers={"User-Agent": "Mozilla/5.0 okx-trader-s2.9"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.read().decode("utf-8")
         if "南北天门" not in code or "x-simulated-trading" not in code:

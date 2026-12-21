@@ -1026,7 +1026,7 @@ class Engine:
             for sig, w in zip(chosen, weights):
                 if time.time() > deadline_ts:
                     return
-                if not quality_gate(plan, len(hist), sig["score"], hour):
+                if slots < 2 and not quality_gate(plan, len(hist), sig["score"], hour):
                     self.log({"action": "open_rate_cap_weak_skip", "plan": plan_name,
                               "inst": sig["inst"], "opens_last_hour": len(hist)})
                     continue

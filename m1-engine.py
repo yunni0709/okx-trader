@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.7"
+ENGINE_VERSION = "M2-2.8"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -156,6 +156,32 @@ def _hist_counted(counted, h, opened_ms=0):
     if str(h.get("posId") or "") in counted:
         return int(h.get("uTime") or 0) <= opened_ms
     return False
+
+def _hist_matches_meta(h, meta, opened_ms):
+    """M2-2.8 posId复用防错配(03:04南ETH同posId两次missing入账
+    +3.0685/+1.5569,新仓43秒消失):净额模式posId同币复用,仅
+    posId+uTime>开仓不足以证明历史行属于本仓。强校验:cTime
+    (本段开仓时刻)不得早于本仓开仓-120s;openAvgPx与本仓均价
+    偏离>2%拒;方向不一致拒。字段缺失不拒(兼容),但快消失仓
+    (age<90s)要求cTime或均价至少一项强证据,否则defer保留跟踪,
+    绝不凭复用posId把旧仓历史入到新仓头上,也不误清活仓。"""
+    ctime=int(h.get("cTime") or 0)
+    if ctime and opened_ms and ctime < opened_ms-120000:
+        return False
+    entry=float(meta.get("price") or 0); oavg=float(h.get("openAvgPx") or 0)
+    if entry and oavg and abs(oavg-entry)/entry>0.02:
+        return False
+    hdir=str(h.get("direction") or h.get("posSide") or "")
+    if hdir in ("long","short") and meta.get("side") and hdir!=meta["side"]:
+        return False
+    return True
+
+def _hist_strong_evidence(h, meta, opened_ms):
+    ctime=int(h.get("cTime") or 0)
+    if ctime and opened_ms and ctime>=opened_ms-120000:
+        return True
+    entry=float(meta.get("price") or 0); oavg=float(h.get("openAvgPx") or 0)
+    return bool(entry and oavg and abs(oavg-entry)/entry<=0.02)
 
 # M2-2.3落袋即时入账(证据:北ALGO pocket_quarter upl+18.803未进
 # realized_cum、pending0,权益中途低估且不可见;南SOL pocket+1.085同类)。
@@ -1177,11 +1203,21 @@ class Engine:
                     continue
                 if _full_close_evidence(h, meta.get("sz")) is not True:
                     continue
+                if not _hist_matches_meta(h, meta, opened_ms):
+                    continue
                 rows.append(h)
             if not rows:
                 continue
             h0 = min(rows, key=lambda h: int(h.get("uTime") or 0))
             pos_id = str(h0.get("posId") or "")
+            _age_s = (time.time()*1000-opened_ms)/1000 if opened_ms else 9999
+            if _age_s < 90 and not _hist_strong_evidence(h0, meta, opened_ms):
+                self.log({"action": "missing_history_deferred_weak_evidence",
+                          "inst": inst, "plan": meta.get("plan"),
+                          "posId": pos_id, "age_s": round(_age_s),
+                          "history_cTime": h0.get("cTime"),
+                          "history_uTime": h0.get("uTime")})
+                continue
             if pos_id and not _hist_counted(counted, h0, opened_ms):
                 pnl_total = float(h0.get("realizedPnl") or 0)
                 plan = meta["plan"]
@@ -1205,7 +1241,7 @@ class Engine:
                           "amount_status": "已入账",
                           "fee": round(abs(float(h0.get("fee") or 0)), 4), "fee_source": "real",
                           "fee_added_to_cum": _fee_added,
-                          "funding_fee": round(float(h0.get("fundingFee") or 0), 4)})
+                          "funding_fee": round(float(h0.get("fundingFee") or 0), 4), "history_cTime": h0.get("cTime"), "history_uTime": h0.get("uTime"), "history_open_avg_px": h0.get("openAvgPx"), "history_close_avg_px": h0.get("closeAvgPx")})
             else:
                 _cleared = _clear_pocket_booked(self.st, inst,
                                                 meta.get("opened_at"))

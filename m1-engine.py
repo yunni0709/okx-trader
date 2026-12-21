@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.21"
+ENGINE_VERSION = "M1-1.22"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -1081,7 +1081,7 @@ class Engine:
                                   for q in self.st["pending_realized"][:30]], "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,
                 "plans": plans, "scan_top": self._scan_cache[1][:8],
                 "errors": self.errors[-10:],
-                "recent_actions": self.recent[-20:]}
+                "recent_actions": self.recent[-80:]}
         atomic_write_json(self.snapshot_path, snap)
         return snap
 
@@ -1100,7 +1100,8 @@ class Engine:
                 need_history = bool(self.st["pending_realized"]) or any(
                     int(v or 0) >= MISSING_CONFIRM_ROUNDS
                     for v in self.st["missing_count"].values())
-                if need_history:
+                if need_history and time.time() - getattr(self, "_hist_at", 0) >= 30:
+                    self._hist_at = time.time()
                     try:
                         hist_rows = self.client.positions_history()
                         self._hist_diag = {"rows": len(hist_rows)}

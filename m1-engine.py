@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.14"
+ENGINE_VERSION = "M1-1.15"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -223,6 +223,16 @@ class Engine:
     # ---- 行情（批量缓存）----
     def tickers(self):
         return self.market.tickers()
+    def _blacklist_untradable(self, inst, err):
+        if "51001" in str(err) or "51155" in str(err):
+            bad = self.st.setdefault("untradable_coins", [])
+            coin = inst.split("-")[0]
+            if coin not in bad:
+                bad.append(coin)
+                self.log({"action": "coin_untradable_blacklisted", "inst": inst})
+            return True
+        return False
+
     def scan_universe(self):
         at, rows = self._scan_cache
         if rows and time.time() - at < 8:
@@ -485,6 +495,7 @@ class Engine:
         try:
             actual = self.client.positions(inst)
         except Exception as e:
+            self._blacklist_untradable(inst, e)
             self.log({"action": "open_skip_position_check_failed", "inst": inst,
                       "error": str(e)[:150]})
             return False
@@ -979,13 +990,7 @@ class Engine:
                         hist.append(time.time())
                 except Exception as e:
                     self.st["cooldown_until"][sig["inst"]] = time.time() + 60
-                    if "51001" in str(e) or "51155" in str(e):
-                        bad = self.st.setdefault("untradable_coins", [])
-                        coin = sig["inst"].split("-")[0]
-                        if coin not in bad:
-                            bad.append(coin)
-                        self.log({"action": "coin_untradable_blacklisted",
-                                  "inst": sig["inst"]})
+                    self._blacklist_untradable(sig["inst"], e)
                     self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
                               "error": str(e)[:150]})
 

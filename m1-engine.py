@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.3"
+ENGINE_VERSION = "M2-2.4"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -257,6 +257,70 @@ def leverage_tier(plan_name, sig):
     return tiers[idx], f"{why};atr={atr:.4f}"
 
 
+def crash_de_risk_candidates(rows):
+    """M2-2.4同向崩盘减仓候选(纯函数可测)。rows=[(upl,inst,margin)]同计划同方向。
+    旧版:南同向合计浮亏<=-3U即砍最差2仓,不看单仓盈亏——3U只是噪声
+    (单仓硬砍线已是15%保证金约3-5U),DOT落袋盈利仓被连带全平。
+    不变量:①触发线=max(南6/北40下限由调用方给,同向保证金10%),噪声不触发;
+    ②只砍单仓浮亏<=-8%保证金的深亏仓,盈利/微亏顺势仓永不被crash连带;
+    ③一次只砍最差1仓,下一轮再评估,禁止集体平仓。返回(inst列表,诊断dict)。"""
+    total_upl=sum(r[0] for r in rows); total_margin=sum(r[2] for r in rows)
+    line=max(6.0, total_margin*0.10)
+    diag={"total_upl":round(total_upl,2),"total_margin":round(total_margin,1),
+          "line":round(line,2)}
+    if total_upl > -line:
+        return [], diag
+    deep=sorted([r for r in rows if r[2]>0 and r[0] <= -r[2]*0.08])
+    diag["deep_losers"]=[r[1] for r in deep]
+    return ([deep[0][1]] if deep else []), diag
+
+
+def refill_allowed(plan_name, hist_len, cap, positions_count, refill_hist, score, now=None):
+    """M2-2.4空槽补仓额度(纯函数可测):令牌桶硬顶防过度交易,但集体平仓后
+    南1/5仓+8/8触顶=闲置。平衡:持仓<3且空槽>=3时,每小时最多2次补仓
+    额度,须中等以上信号|score|>=0.0025,补仓仍计入open_history且调用方
+    降杠杆档+减半保证金;同币冷却/4h上限不变。额度用完即回硬顶。"""
+    now=now or time.time()
+    if hist_len < cap:
+        return False  # 未触顶走正常通道,不消耗额度
+    if positions_count >= 3:
+        return False
+    if abs(float(score or 0)) < 0.0025:
+        return False
+    recent=[t for t in (refill_hist or []) if now-t < 3600]
+    return len(recent) < 2
+
+
+def migrate_loser_cooldowns(st, now=None):
+    """M2-2.4输家冷却迁移(纯函数可测):2.2前重启钳制把cooldown_until清到
+    30秒并落盘,2.3迁移只认hard_cut_history.until(南仅last+120s)补不回
+    600/1800s全量冷却,ASTS硬砍8分钟后重开。按last_ts+全量冷却重建:
+    连砍>=2拉黑4h;有plan记录按南600/北1800;旧记录无plan保守1800
+    (一次性迁移,宁可多等不可重投输家)。只延长不缩短现有冷却。"""
+    now=now or time.time()
+    for inst, rec in list((st.get("hard_cut_history") or {}).items()):
+        try:
+            rec=rec or {}
+            last=float(rec.get("last_ts") or 0)
+            if not last:
+                continue
+            if int(rec.get("streak",0))>=2:
+                cd=14400
+            elif rec.get("plan")=="nantianmen":
+                cd=600
+            elif rec.get("plan")=="beitianmen":
+                cd=1800
+            else:
+                cd=1800
+            target=max(float(rec.get("until") or 0), last+cd)
+            if target>now:
+                cur=float(st.setdefault("cooldown_until",{}).get(inst,0))
+                st["cooldown_until"][inst]=max(cur,target)
+        except (TypeError,ValueError):
+            pass
+    return st
+
+
 class Engine:
     def __init__(self, cfg, client, state_path=None, snapshot_path=None, log_path=None, bus=None):
         self.cfg, self.client = cfg, client
@@ -265,19 +329,9 @@ class Engine:
         self.snapshot_path = snapshot_path or os.path.join(HERE, "snapshot_app.json")
         self.log_path = log_path or os.path.join(HERE, "trades_app.jsonl")
         self.st = self.store.load()
-        # M2-2.3 旧版每次重启把全部冷却钳到30秒,输家冷却(南10m/北30m/拉黑4h)
-        # 更新重启即失效(NEAR第三次重开/ASTS硬砍8分钟重开)。删除钳制;
-        # 并从hard_cut_history.until补登记迁移,2.2前亏损冷却重启后仍生效。
-        for _inst, _rec in list((self.st.get("hard_cut_history") or {}).items()):
-            try:
-                _until = float((_rec or {}).get("until") or 0)
-                if _until > time.time():
-                    _cd = 14400 if int((_rec or {}).get("streak",0))>=2 else 0
-                    _target = max(_until, float((_rec or {}).get("last_ts") or 0)+_cd) if _cd else _until
-                    self.st.setdefault("cooldown_until",{})[_inst] = max(
-                        float(self.st["cooldown_until"].get(_inst,0)), _target)
-            except (TypeError, ValueError):
-                pass
+        # M2-2.4输家冷却全量重建(见migrate_loser_cooldowns):重启/更新
+        # 不得清掉或缩短冷却,ASTS连砍重开根源在此。
+        migrate_loser_cooldowns(self.st)
         self.recent, self.errors = [], []
         self.ledger = SafeLedger(self.st, self.log)
         self.market = MarketCache(client)
@@ -911,23 +965,33 @@ class Engine:
                 self.ledger.queue(inst, meta, est_pnl=upl)
                 self.drop_tracking(inst)
                 live_by.pop(inst, None)
-        # 同向崩盘：同计划同方向合计浮亏超线砍最差 2 仓
-        for plan_name, crash_line in (("beitianmen", 25), ("nantianmen", 3)):
+        # 同向崩盘减仓(M2-2.4):旧版南合计-3U砍最差2仓无差别连带盈利仓,
+        # 00:45 BCH/DOT被集体平。现触发线=同向保证金10%(下限6U,北同理
+        # 按保证金缩放不再写死25),只砍浮亏<=-8%保证金最差1仓/轮,
+        # 盈利顺势仓永不连带;单仓深亏仍有15%硬砍线兜底。
+        for plan_name in ("beitianmen", "nantianmen"):
             for side in ("long", "short"):
-                rows = [(float(live_by[i].get("upl") or 0), i)
+                rows = [(float(live_by[i].get("upl") or 0), i,
+                         float(live_by[i].get("margin") or m.get("margin_est") or 0))
                         for i, m in self.st["positions"].items()
                         if m["plan"] == plan_name and m["side"] == side and i in live_by]
-                if rows and sum(r[0] for r in rows) <= -crash_line:
-                    for upl, inst in sorted(rows)[:2]:
-                        meta = self.st["positions"][inst]
-                        try:
-                            self.close_position(inst, meta, "crash_de_risk",
-                                                abs(float(live_by[inst]["pos"])))
-                        except Exception:
-                            continue
-                        self.register_hard_cut(inst, meta)
-                        self.ledger.queue(inst, meta, est_pnl=upl)
-                        self.drop_tracking(inst); live_by.pop(inst, None)
+                if not rows:
+                    continue
+                victims, _diag = crash_de_risk_candidates(rows)
+                if _diag["total_upl"] <= -_diag["line"]:
+                    self.log({"action": "crash_de_risk_diag", "plan": plan_name,
+                              "side": side, "victims": victims, **_diag})
+                for inst in victims:
+                    meta = self.st["positions"][inst]
+                    upl = float(live_by[inst].get("upl") or 0)
+                    try:
+                        self.close_position(inst, meta, "crash_de_risk",
+                                            abs(float(live_by[inst]["pos"])))
+                    except Exception:
+                        continue
+                    self.register_hard_cut(inst, meta)
+                    self.ledger.queue(inst, meta, est_pnl=upl)
+                    self.drop_tracking(inst); live_by.pop(inst, None)
         # 落袋 / 强势加仓 / 弱仓轮动
         for inst, meta in list(self.st["positions"].items()):
             p = live_by.get(inst)
@@ -1062,11 +1126,12 @@ class Engine:
         rec = self.st["hard_cut_history"].get(inst, {})
         now = time.time()
         streak = int(rec.get("streak", 0)) + 1 if now - float(rec.get("last_ts", 0)) <= 4 * 3600 else 1
+        # M2亏损币不反复重投:硬砍后同币冷却北30m/南10m(两方向),连砍>=2拉黑4h
+        # until写全量冷却+记录plan,重启迁移才能完整重建(旧南until仅120s)
+        _cd = 14400 if streak>=2 else (1800 if meta["plan"]=="beitianmen" else 600)
         self.st["hard_cut_history"][inst] = {
             "streak": streak, "last_ts": now, "side": meta["side"],
-            "until": now + plan["hard_cut_cooldown_s"]}
-        # M2亏损币不反复重投:硬砍后同币冷却北30m/南10m(两方向),连砍>=2拉黑4h
-        _cd = 14400 if streak>=2 else (1800 if meta["plan"]=="beitianmen" else 600)
+            "plan": meta["plan"], "until": now + _cd}
         self.st["cooldown_until"][inst] = max(float(self.st["cooldown_until"].get(inst,0)), now+_cd)
 
     # ---- 开仓决策 ----
@@ -1302,19 +1367,39 @@ class Engine:
         for sig, w in zip(chosen, weights):
             if time.time() > deadline_ts:
                 return
+            _refill = False
             if len(hist) >= plan["open_cap_hour"]:
-                # M2令牌桶硬顶:强信号/空槽都不绕过(旧slots>=2完全绕过致南36次/时)
-                self.log({"action": "open_rate_cap_hard_skip", "plan": plan_name,
-                          "inst": sig["inst"], "opens_last_hour": len(hist),
-                          "cap": plan["open_cap_hour"]})
-                continue
+                # M2-2.4:硬顶防过度交易不变,但集体平仓后持仓<3闲置时给
+                # 每小时最多2次补仓额度(中等信号+降杠杆+减半保证金,见
+                # refill_allowed);额度外仍硬顶,旧slots绕过36次/时不复发。
+                _pos_n = sum(1 for m in self.st["positions"].values()
+                             if m["plan"] == plan_name)
+                _refill = refill_allowed(
+                    plan_name, len(hist), plan["open_cap_hour"], _pos_n,
+                    self.st.get("refill_history", {}).get(plan_name, []),
+                    sig.get("score"))
+                if not _refill:
+                    self.log({"action": "open_rate_cap_hard_skip", "plan": plan_name,
+                              "inst": sig["inst"], "opens_last_hour": len(hist),
+                              "cap": plan["open_cap_hour"], "positions": _pos_n})
+                    continue
+                self.st.setdefault("refill_history", {}).setdefault(
+                    plan_name, []).append(time.time())
+                self.log({"action": "open_refill_allowance", "plan": plan_name,
+                          "inst": sig["inst"], "positions": _pos_n,
+                          "opens_last_hour": len(hist)})
             lev, lev_why = leverage_tier(plan_name, sig)
+            if _refill:
+                lev = min(lev, 20 if plan_name == "nantianmen" else 10)
+                lev_why += ";空槽补仓降杠杆档"
             sig = dict(sig); sig["leverage_tier_why"] = lev_why
             margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
+            if _refill:
+                margin *= 0.5  # 补仓额度减半保证金,防触顶后报复性重仓
             sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
             margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
             # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
-            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12))
+            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * (0.5 if _refill else 1))
             margin = min(margin, plan["max_margin"])
             # M2-2.3风险预算恒定:名义帽=max_margin*基准杠杆(南1400/北3000),
             # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大

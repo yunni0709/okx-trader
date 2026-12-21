@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.9"
+ENGINE_VERSION = "M1-1.10"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -140,8 +140,9 @@ class SafeLedger(Ledger):
                 u_time = int(h.get("uTime") or 0)
                 if u_time <= opened_ms:
                     continue
-                if queued_ms and u_time < queued_ms - 120000:
-                    continue
+                # 不用 queued_at 做时间窗：TP/SL 可能在漏报确认前很久已全平，
+                # 历史 uTime 早于排队时间是常态，旧窗把真历史全过滤掉致pending积压。
+                # 防错配靠 opened_at 下界+posId+全平证据+最早候选。
                 if _full_close_evidence(h, item.get("close_sz")) is False:
                     continue
                 cand.append(h)

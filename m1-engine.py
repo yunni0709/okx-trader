@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.26"
+ENGINE_VERSION = "M1-1.27"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -904,7 +904,9 @@ class Engine:
 
     def open_new(self, live_by, deadline_ts):
         hour = datetime.datetime.now().hour
-        for plan_name, plan in PLANS.items():
+        deadline_ts = max(deadline_ts, time.time() + 60)
+        for plan_name in ("nantianmen", "beitianmen"):
+            plan = PLANS[plan_name]
             if time.time() > deadline_ts:
                 self.log({"action": "cycle_budget_skip_open", "plan": plan_name}); return
             _, eq_live, eq_est = self.equity(plan_name, live_by)

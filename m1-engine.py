@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.13"
+ENGINE_VERSION = "M2-2.14"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,13 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.14加仓名义帽/小保证金收口/轮动估盈校准(04:24巡检:AAVE
+# strong_add后名义3392>北帽3000;南ETH margin4.19<5同额跳过21次;
+# INJ weak_rotate估盈+0.4418入账-3.487后cooldown_exempt重开)。
+# 根源类:开仓路径的名义帽/保证金下限/净盈亏口径未与加仓/轮动/
+# 豁免路径共用。不变量:任一路径加后名义<=单仓帽(南1400/北3000/
+# 大币700);sizing要么>=min_margin要么抑制重试;轮动冷却按扣平仓
+# 费后净估盈(含已入账落袋)分级,近期轮动输家不享强信号豁免。
 # M2-2.13规格冷却全路径(04:14 ZHONGJI 51121复发:04:11 diag cooldown
 # 后04:13轮动补开再拒)。根源类:规格闸只在候选循环,轮动更强候选/
 # 南机会轮动/strong_add/partial_close/保护单sz未全覆盖,且51121迁移
@@ -311,6 +318,66 @@ def south_opportunity_coins(scan, slots):
     return [r["coin"] for r in (scan or [])[:n]
             if abs(float(r.get("chg24h") or 0)) >= chg_min]
 
+def notional_cap_for(plan_name, coin=None):
+    """单仓名义帽全路径共用:南1400/北3000,南大币700。"""
+    if plan_name == "nantianmen" and coin in MAJOR_COINS:
+        return 700.0
+    plan = PLANS[plan_name]
+    return float(plan["max_margin"]) * float(plan["leverage"])
+
+def strong_add_terms(margin, leverage, plan_name, coin=None,
+                     current_notional=None):
+    """强势加仓量:期望+50%保证金,但加后保证金<=add_cap(大币25)
+    且加后名义<=单仓帽。AAVE 56.53x40倍加50%=名义3392>3000,
+    旧版只查保证金帽120漏名义帽。返回(可加保证金,是否被帽截断);
+    存量已超帽返回0,绝不再加。"""
+    margin = float(margin or 0); lev = float(leverage or 0)
+    if margin <= 0 or lev <= 0:
+        return 0.0, False
+    # live名义与margin*lev取大者防meta滞后低估敞口
+    eff_margin = max(margin, float(current_notional or 0) / lev)
+    margin_cap = 25.0 if (plan_name == "nantianmen"
+                          and coin in MAJOR_COINS) else float(PLANS[plan_name]["add_cap"])
+    room = min(margin_cap - eff_margin,
+               notional_cap_for(plan_name, coin) / lev - eff_margin)
+    desired = margin * 0.5
+    add = max(0.0, min(desired, room))
+    return round(add, 4), add < desired - 1e-9
+
+def margin_floor_terms(margin, min_margin, leverage, notional_cap,
+                       budget_left=None, margin_cap=None):
+    """小保证金收口:近线(>=下限一半)且抬到下限不破名义帽/预算/
+    保证金帽则抬到下限开仓(ETH 4.19->5,名义175<<700);远线
+    (<一半)不硬凑,调用方抑制重试。返回(动作,保证金)。"""
+    margin = float(margin or 0); min_margin = float(min_margin or 0)
+    if margin >= min_margin:
+        return "ok", margin
+    if margin < min_margin * 0.5:
+        return "skip", margin
+    if min_margin * float(leverage or 0) > float(notional_cap or 0):
+        return "skip", margin
+    if budget_left is not None and min_margin > float(budget_left):
+        return "skip", margin
+    if margin_cap is not None and min_margin > float(margin_cap):
+        return "skip", margin
+    return "bump", min_margin
+
+def est_close_net_pnl(upl, notional, pocket_booked=0.0):
+    """平仓净估盈:整仓口径=已入账落袋+余仓浮盈-平仓费估算
+    (taker0.05%名义)。INJ upl+0.4418名义~2313扣费1.156后
+    -0.71为输家,旧版按毛浮盈登记盈利短冷却300s致快速重开。"""
+    return round(float(pocket_booked or 0) + float(upl or 0)
+                 - abs(float(notional or 0)) * 0.0005, 4)
+
+def recent_rotate_loser(st, inst, now=None):
+    """近期轮动输家(净估盈/入账为负且冷却未到期)不享豁免。"""
+    now = now or time.time()
+    rec = (st.get("rotate_cooldown_history") or {}).get(inst) or {}
+    pnl = rec.get("pnl")
+    return (pnl is not None and float(pnl) < 0
+            and now < float(rec.get("until") or 0))
+
+
 def _register_rotate_cooldown(st, inst, plan, side=None,
                               reason="weak_rotate", now=None, pnl=None):
     now = now or time.time()
@@ -422,7 +489,7 @@ class SafeLedger(Ledger):
                     _cd = 1800 if item.get("plan") == "beitianmen" else 600
                     self.st["cooldown_until"][item["inst"]] = max(
                         float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + _cd)
-                elif item.get("reason") in ROTATE_REASONS:
+                if item.get("reason") in ROTATE_REASONS:  # M2-2.14入账盈亏回写轮动史,输家不豁免
                     _register_rotate_cooldown(self.st, item["inst"],
                         item.get("plan"), None, item.get("reason"),
                         pnl=float(_h[0].get("realizedPnl") or 0) if _h else None)
@@ -488,7 +555,7 @@ class SafeLedger(Ledger):
                         self.st["cooldown_until"][item["inst"]] = max(
                             float(self.st["cooldown_until"].get(item["inst"], 0)),
                             time.time() + 14400)
-                elif item.get("reason") in ROTATE_REASONS:
+                if item.get("reason") in ROTATE_REASONS:  # M2-2.14同上,亏损轮动史pnl为负
                     # 盈利轮动入账登记冷却(平仓瞬间已登记则单调延长;
                     # 旧版pending/状态丢失时此为最后防线)
                     _register_rotate_cooldown(self.st, item["inst"],
@@ -1581,16 +1648,21 @@ class Engine:
                 "notional": round(sz * price * ct, 2), "leverage": leverage,
                 "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5), "leverage_tier_why": sig.get("leverage_tier_why")}
         # 名义价值校验:实际名义须≈保证金x杠杆,偏离>25%或超单仓上限1.05倍拒单
+        _cap = notional_cap_for(plan_name, inst.split("-")[0])
         if (abs(meta["notional"]-margin*leverage) > margin*leverage*0.25
-                or meta["margin_est"] > plan["max_margin"]*1.05):
+                or meta["margin_est"] > plan["max_margin"]*1.05
+                or meta["notional"] > _cap * 1.02):  # M2-2.14开仓入口名义帽硬闸
             self.log({"action": "open_skip_notional_mismatch", "plan": plan_name,
                       "inst": inst, "notional": meta["notional"],
                       "expected": round(margin*leverage,2),
                       "margin_est": meta["margin_est"]}); return False
         min_margin = 20 if plan_name == "beitianmen" else 5
         if meta["margin_est"] < min_margin:
+            # M2-2.14量化后粉尘:抑制5分钟防同额循环重试占周期/刷日志
+            self.st.setdefault("margin_skip_until", {})[inst] = time.time() + 300
             self.log({"action": "open_skip_margin_below_floor", "plan": plan_name,
-                      "inst": inst, "margin_est": meta["margin_est"], "min_margin": min_margin})
+                      "inst": inst, "margin_est": meta["margin_est"], "min_margin": min_margin,
+                      "suppress_s": 300})
             return False
         try:
             self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
@@ -1873,12 +1945,15 @@ class Engine:
                 mom = 0.0
             mode = "strong" if mom >= 0.0015 else "weak" if mom <= 0.0003 else "normal"
             # 强势加仓：浮盈>10%保证金+强趋势，加 50% 一次，不加亏损仓
+            _add_margin, _add_capped = strong_add_terms(
+                margin, meta.get("leverage"), meta["plan"],
+                inst.split("-")[0], current_notional=p.get("notionalUsd")
+                or meta.get("notional"))
             if (not self._is_blacklisted(inst) and self._spec_ok(inst, meta["plan"])  # M2-2.13加仓同过规格闸
                     and margin >= 5 and upl > margin * 0.10 and mode == "strong"
                     and not self.st["add_done"].get(inst)
-                    and margin * 1.5 <= (25.0 if (meta["plan"] == "nantianmen"
-                        and inst.split("-")[0] in MAJOR_COINS) else plan["add_cap"])):
-                add_margin = margin * 0.5
+                    and _add_margin > 0):  # M2-2.14加后名义<=单仓帽,超帽截断/存量超帽不加
+                add_margin = _add_margin
                 price = self.mark_px(inst) or meta["price"]
                 spec = self.instrument(inst)
                 ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
@@ -1904,7 +1979,11 @@ class Engine:
                         _arow = {"action": "strong_add", "inst": inst,
                                  "plan": meta["plan"], "add_margin": add_margin,
                                  "add_sz": add_sz, "fee": _afee,
-                                 "fee_source": _asrc}
+                                 "fee_source": _asrc,
+                                 "notional_after": meta["notional"],
+                                 "notional_cap": notional_cap_for(
+                                     meta["plan"], inst.split("-")[0]),
+                                 "capped_by_notional": _add_capped}
                         if _arej:
                             _arow["fee_magnitude_rejected"] = True
                         self.log(_arow)
@@ -1977,17 +2056,21 @@ class Engine:
                         except Exception:
                             continue
                     if stronger:
+                        _est_net = est_close_net_pnl(
+                            upl, float(p.get("notionalUsd") or meta.get("notional") or 0),
+                            _pocket_booked_amount(self.st, inst, meta.get("opened_at")))
                         try:
                             self.close_position(inst, meta, "weak_rotate", sz)
-                            if upl < 0:
+                            if _est_net < 0:  # M2-2.14按净估盈判输家(INJ毛+0.44净-0.71)
                                 # M2-2.1:LINK弱轮动亏-8.09后44秒重开,冷却等入账太晚;
                                 # 平仓瞬间即登记输家冷却,pending未resolve另有开仓拦截
                                 self.register_hard_cut(inst, meta)
                             # M2-2.3:盈利轮动同样冷却(01:44 LINK +0.66后
                             # 38秒重开往返费>盈利),不论盈亏平仓瞬间登记
                             self.register_rotate_cooldown(inst, meta,
-                                                          "weak_rotate", pnl=upl)
-                            self.ledger.queue(inst, meta, est_pnl=upl)
+                                                          "weak_rotate", pnl=_est_net)
+                            self.ledger.queue(inst, meta, est_pnl=_est_net,
+                                              est_upl_gross=upl)
                             self.drop_tracking(inst); live_by.pop(inst, None)
                         except Exception as e:
                             self.errors.append({"inst": inst, "error": str(e)[:150]})
@@ -2191,7 +2274,11 @@ class Engine:
                                     "south_opportunity_rotate")
                 # M2-2.3:南轮动同理登记600s冷却,防腾位币立即被重选
                 self.register_rotate_cooldown(inst, _meta,
-                                              "south_opportunity_rotate", pnl=weak[1])
+                                              "south_opportunity_rotate",
+                                              pnl=est_close_net_pnl(
+                                                  weak[1], _meta.get("notional"),
+                                                  _pocket_booked_amount(
+                                                      self.st, inst, _meta.get("opened_at"))))
             except Exception as e:
                 self.errors.append({"inst": inst, "error": str(e)[:120]})
 
@@ -2293,6 +2380,8 @@ class Engine:
                 _rej[coin]="blacklisted"; continue  # M2-2.6固定池/兜底池同样挡拉黑(旧版只挡扫盘)
             if not self._spec_ok(inst, plan_name):
                 _rej[coin]="spec_bad"; continue  # M2-2.7合约校验前置,不占信号/尝试计数
+            if time.time() < float((self.st.get("margin_skip_until") or {}).get(inst, 0)):
+                _rej[coin]="margin_too_small_suppressed"; continue  # M2-2.14小保证金抑制期
             _in_cd = time.time() < self.st["cooldown_until"].get(inst, 0)
             if any(q.get("inst") == inst for q in self.st.get("pending_realized") or []):
                 _rej[coin]="pending_unreconciled"; continue  # M2-2.1:同币pending未对账禁止重开(防44秒重开)
@@ -2313,12 +2402,14 @@ class Engine:
                 return
             # M2-2.12:4h上限移到取信号后判豁免(旧顺序强信号也穿不过);
             # 拉黑/pending/spec/held/reopen仍在信号前全挡,不豁免。
-            _cap_exempt = _cap_hit and coin_4h_cap_exempt(
+            _cap_exempt = (_cap_hit and coin_4h_cap_exempt(
                 sig["score"], slots, rec.get("streak", 0), plan_name)
+                and not recent_rotate_loser(self.st, inst))  # M2-2.14轮动输家不豁免
             if _cap_hit and not _cap_exempt:
                 _rej[coin]="coin_4h_cap3"; continue
-            _cd_exempt = _in_cd and strong_cooldown_exempt(
+            _cd_exempt = (_in_cd and strong_cooldown_exempt(
                 sig["score"], slots, rec.get("streak", 0), plan_name)
+                and not recent_rotate_loser(self.st, inst))  # M2-2.14 INJ入账-3.49后7分钟豁免重开
             if _in_cd and not _cd_exempt:
                 _rej[coin]="cooldown"; continue
             if abs(sig["score"]) < min_score and not idle_strong_ok(sig["score"], slots, min_score):
@@ -2479,10 +2570,20 @@ class Engine:
                 _notional_cap = min(_notional_cap, _major_caps[2])  # 大币名义<=700
             margin = min(margin, _notional_cap / lev)
             min_margin = 20 if plan_name == "beitianmen" else 5
-            if margin < min_margin:
+            _mf_act, margin = margin_floor_terms(
+                margin, min_margin, lev, _notional_cap,
+                budget_left=budget_left,
+                margin_cap=_major_caps[1] if _major_caps else plan["max_margin"])
+            if _mf_act == "bump":
+                self.log({"action": "open_margin_bumped_to_floor", "plan": plan_name,
+                          "inst": sig["inst"], "margin": margin,
+                          "min_margin": min_margin})
+            elif _mf_act == "skip":
+                # M2-2.14远线小保证金抑制5分钟,同币同额不再每周期重试
+                self.st.setdefault("margin_skip_until", {})[sig["inst"]] = time.time() + 300
                 self.log({"action": "open_skip_margin_too_small", "plan": plan_name,
                           "inst": sig["inst"], "margin": round(margin, 4),
-                          "min_margin": min_margin})
+                          "min_margin": min_margin, "suppress_s": 300})
                 continue
             hist.append(time.time())  # 尝试即计数(含失败/拒单),口径与adapt一致
             self.st["open_history"][plan_name] = hist

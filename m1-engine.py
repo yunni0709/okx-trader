@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.1"
+ENGINE_VERSION = "M2-2.2"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -23,6 +23,15 @@ def _validate_update_payload_m2(payload):
         return False, "not an M1/M2 engine update"
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
+
+# M2-2.2探针提速(用户01:24所有探针再快一点;PEPE保护单已成交确认滞后3分15秒):
+# missing确认轮次10->3。防漏报活仓误平不变量:确认类证据(平仓历史全平/
+# 51169)只清跟踪入账、永不下单;探针真平活仓仅当估算浮盈过硬砍线
+# (或穿TP),与live硬砍同线。未过线=可能仍是漏报活仓,保留跟踪继续
+# 单币复查+历史核对,绝不因"待核实太久"强平。
+MISSING_CONFIRM_ROUNDS = 3
+UNVERIFIED_EMPTY_CHECKS = 2   # 单币连续查空次数(原3)
+UNVERIFIED_AGE_S = 180        # 持仓年龄探针线(原600s)
 
 # M1-1.5 南仓扩池+冷却缩短（用户授权云泥判断）：南池6→10个主流币，
 # 新增 TRX/DOT/ATOM/UNI（与北池不重叠；BTC/ETH 历史拖累且波动低不加）。
@@ -645,6 +654,7 @@ class Engine:
             if inst in live_by:
                 self.st["missing_count"].pop(inst, None)
                 meta.pop("fallback_no_position", None)
+                meta.pop("unverified_empty_checks", None)
                 lp = live_by[inst]
                 if lp.get("posId"):
                     meta["pos_id"] = lp["posId"]
@@ -655,9 +665,9 @@ class Engine:
                 continue
             mc = self.st["missing_count"]
             mc[inst] = int(mc.get(inst, 0)) + 1
-            # M2-2.1漏报单币复查:全量接口漏报时单币查询常能找回(NEAR missing 7轮);
-            # 找回即恢复live跟踪,查空且无成交记录=从未成交,清跟踪不排pending防卡账。
-            if mc[inst] >= 3:
+            # M2-2.2漏报单币复查首轮即查(原mc>=3):全量接口漏报时单币查询常能
+            # 找回;找回即恢复live跟踪,查空且无成交记录=从未成交,清跟踪不排pending。
+            if mc[inst] >= 1:
                 try:
                     single = self.client.positions(inst)
                 except Exception:
@@ -668,10 +678,14 @@ class Engine:
                         meta["pos_id"] = lp["posId"]
                     mc.pop(inst, None)
                     meta.pop("fallback_no_position", None)
+                    meta.pop("unverified_empty_checks", None)
                     live_by[inst] = lp  # M2-2.5注入live_by,本轮snapshot/manage即恢复live,不再显示待核实
                     self.log({"action": "unverified_recovered_single_check",
                               "inst": inst, "plan": meta.get("plan")})
                     continue
+                if single == []:
+                    # 单币查空从首轮计数(mc1=1,mc2=2达UNVERIFIED_EMPTY_CHECKS)
+                    meta["unverified_empty_checks"] = int(meta.get("unverified_empty_checks") or 0) + 1
                 if single == [] and mc[inst] >= MISSING_CONFIRM_ROUNDS and not meta.get("fallback_no_position"):
                     opened_ms = _iso_ms(meta.get("opened_at"))
                     try:
@@ -680,7 +694,15 @@ class Engine:
                             private=True) or []
                     except Exception:
                         fills = None
-                    if fills is not None and not any(
+                    try:
+                        _open_age = time.time() - datetime.datetime.fromisoformat(
+                            meta.get("opened_at") or "").timestamp()
+                    except Exception:
+                        _open_age = 9999
+                    # M2-2.2守卫:never-filled清跟踪仅限开仓<=300s。老仓fills
+                    # 窗口(limit20)可能被新成交挤出,查空≠未成交,误清会叠仓;
+                    # 老仓走探针/历史确认,不清跟踪。
+                    if fills is not None and _open_age <= 300 and not any(
                             int(f.get("ts") or 0) >= opened_ms for f in fills):
                         self.log({"action": "open_never_filled_drop_tracking",
                                   "inst": inst, "plan": meta.get("plan"),
@@ -688,32 +710,55 @@ class Engine:
                         self.st["cooldown_until"][inst] = time.time() + 30
                         self.drop_tracking(inst)
                         continue
-                    # M2-2.5待核实终局不变量:单币查空+有成交记录旧版无分支,
-                    # AVAX漏报26分钟无限期待核实。连续3次单币查空(或开仓>10分钟
-                    # 且missing>=10)强制兜底平仓探针:有仓真平入pending对账,
-                    # 51169无仓确认清跟踪排pending等历史,禁止无限期待核实。
-                    meta["unverified_empty_checks"] = int(meta.get("unverified_empty_checks") or 0) + 1
+                    # M2-2.2终局探针提速:missing>=3且(单币连续查空>=2或年龄
+                    # >180s)即探针(原missing>=10/查空3/年龄600s,PEPE等3分15秒)。
+                    # 不变量:探针真平仅当估算浮盈过硬砍线/穿TP(同risk fallback线);
+                    # 未过线可能是漏报活仓,只保留跟踪继续复查,禁止强平误杀。
+                    # 已平仓由首轮平仓历史确认清跟踪(见reconcile_missing_history)。
                     try:
                         _age_s = time.time() - datetime.datetime.fromisoformat(
                             meta.get("opened_at") or "").timestamp()
                     except Exception:
                         _age_s = 9999
-                    if meta["unverified_empty_checks"] >= 3 or _age_s >= 600:
-                        self.log({"action": "unverified_terminal_close_probe",
-                                  "inst": inst, "plan": meta.get("plan"),
-                                  "missing_count": mc[inst],
-                                  "empty_checks": meta["unverified_empty_checks"],
-                                  "age_s": round(_age_s)})
-                        try:
-                            self.close_position(inst, meta, "unverified_terminal")
-                            self.confirm_closed(inst, meta, "unverified_terminal_close_ok")
-                        except OkxError as e:
-                            if "51169" in str(e):
-                                meta["fallback_no_position"] = True
-                                self.confirm_closed(inst, meta, "no_position_51169")
-                            else:
-                                self.errors.append({"inst": inst, "error": str(e)[:150]})
-                        continue
+                    if mc[inst] >= MISSING_CONFIRM_ROUNDS and (
+                            meta["unverified_empty_checks"] >= UNVERIFIED_EMPTY_CHECKS
+                            or _age_s >= UNVERIFIED_AGE_S):
+                        _est = estimate_upl(meta, self.mark_px(inst))
+                        _plan = PLANS[meta["plan"]]
+                        _mgn = float(meta.get("margin_est") or 0)
+                        _line = min(_plan["hard_cut_usdt"],
+                                    _mgn * _plan["hard_cut_pct"] or _plan["hard_cut_usdt"])
+                        _line = max(_line, _mgn * 0.15) if _mgn else _line
+                        _px, _entry = self.mark_px(inst), float(meta.get("price") or 0)
+                        _dir = 1 if meta["side"] == "long" else -1
+                        _tp = float(meta.get("tp") or 0)
+                        _tp_crossed = bool(_tp and _entry and (_tp - _entry) * _dir > 0
+                                           and (_px - _tp) * _dir >= 0)
+                        if _est is not None and (_tp_crossed or _est <= -_line):
+                            self.log({"action": "unverified_terminal_close_probe",
+                                      "inst": inst, "plan": meta.get("plan"),
+                                      "missing_count": mc[inst],
+                                      "empty_checks": meta["unverified_empty_checks"],
+                                      "age_s": round(_age_s),
+                                      "est_upl": round(_est, 4), "line": round(_line, 4)})
+                            try:
+                                self.close_position(inst, meta, "unverified_terminal")
+                                self.confirm_closed(inst, meta, "unverified_terminal_close_ok")
+                            except OkxError as e:
+                                if "51169" in str(e):
+                                    meta["fallback_no_position"] = True
+                                    self.confirm_closed(inst, meta, "no_position_51169")
+                                else:
+                                    self.errors.append({"inst": inst, "error": str(e)[:150]})
+                            continue
+                        if mc[inst] == MISSING_CONFIRM_ROUNDS or mc[inst] % 10 == 0:
+                            self.log({"action": "unverified_probe_deferred_no_misclose",
+                                      "inst": inst, "plan": meta.get("plan"),
+                                      "missing_count": mc[inst],
+                                      "empty_checks": meta["unverified_empty_checks"],
+                                      "age_s": round(_age_s),
+                                      "est_upl": None if _est is None else round(_est, 4),
+                                      "line": round(_line, 4)})
             if meta.get("fallback_no_position") and mc[inst] >= MISSING_CONFIRM_ROUNDS:
                 self.confirm_closed(inst, meta, "no_position_51169")
             elif mc[inst] >= 1:
@@ -763,8 +808,10 @@ class Engine:
         for inst, meta in list(self.st["positions"].items()):
             if inst in live_by:
                 continue
-            if int(self.st["missing_count"].get(inst, 0)) < MISSING_CONFIRM_ROUNDS:
-                continue
+            # M2-2.2首轮即查:PEPE类保护单已成交、本地确认滞后,缺失第1轮
+            # (mc尚为0,本函数在reconcile_missing递增前跑)就认全平历史清跟踪。
+            # 安全:只认uTime>开仓+posId匹配+全平证据,只清跟踪入账永不下单,
+            # 漏报活仓无全平历史不会被误清。
             opened_ms = _iso_ms(meta.get("opened_at"))
             rows = []
             for h in hist_rows:
@@ -1790,11 +1837,16 @@ class Engine:
                 if self.st.pop("m2_just_reset",None):
                     live=self.client.positions()
                 self.adopt_orphans(live)
-                # 历史查询每轮合并一次：pending 入账 + 漏报仓全平证据核对
-                need_history = bool(self.st["pending_realized"]) or any(
-                    int(v or 0) >= MISSING_CONFIRM_ROUNDS
-                    for v in self.st["missing_count"].values())
-                if need_history and time.time() - getattr(self, "_hist_at", 0) >= 30:
+                # 历史查询:pending入账+漏报仓全平证据。M2-2.2缺失首轮
+                # (跟踪仓不在live且mc=0)立即查不等30s节流,后续缺失中15s、
+                # 仅pending时30s;确认类只清跟踪不下单,提速无误平风险。
+                _tracked_missing = [i for i in self.st["positions"] if i not in live_by]
+                _first_missing = any(
+                    int(self.st["missing_count"].get(i, 0)) == 0
+                    for i in _tracked_missing)
+                need_history = bool(self.st["pending_realized"]) or bool(_tracked_missing)
+                _hist_interval = 0 if _first_missing else (15 if _tracked_missing else 30)
+                if need_history and time.time() - getattr(self, "_hist_at", 0) >= _hist_interval:
                     self._hist_at = time.time()
                     try:
                         hist_rows = self.client.positions_history()

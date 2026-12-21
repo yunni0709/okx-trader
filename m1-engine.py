@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.17"
+ENGINE_VERSION = "M1-1.18"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -1055,6 +1055,7 @@ class Engine:
                 "simulated": True, "dry_run": self.cfg.dry_run,
                 "live_positions": len(live), "tracked_positions": len(self.st["positions"]),
                 "pending_realized": len(self.st["pending_realized"]),
+                "hist_diag": getattr(self, "_hist_diag", {}),
                 "pending_items": [{"inst": q.get("inst"), "plan": q.get("plan"),
                                    "reason": q.get("reason"),
                                    "attempts": q.get("attempts", 0),
@@ -1084,6 +1085,7 @@ class Engine:
                 if need_history:
                     try:
                         hist_rows = self.client.positions_history()
+                        self._hist_diag = {"rows": len(hist_rows)}
                         # 历史默认只回最新100行，过度交易下旧pending被挤出窗口永远对不上：
                         # 用 after 游标翻页补到500行（只读接口）。
                         try:
@@ -1112,6 +1114,22 @@ class Engine:
                         self.ledger.book_history(
                             hist_rows, tracked_insts=set(self.st["positions"]))
                         self.reconcile_missing_history(hist_rows, live_by)
+                        try:
+                            from collections import Counter
+                            self._hist_diag.update({
+                                "rows_total": len(hist_rows),
+                                "oldest": min((int(h.get("uTime") or 0)
+                                               for h in hist_rows), default=0),
+                                "newest": max((int(h.get("uTime") or 0)
+                                               for h in hist_rows), default=0),
+                                "by_inst": dict(Counter(
+                                    h.get("instId") for h in hist_rows).most_common(12)),
+                                "pending_by_inst": dict(Counter(
+                                    q.get("inst") for q in
+                                    self.st["pending_realized"]).most_common(12)),
+                            })
+                        except Exception:
+                            pass
                     except Exception as e:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
                 self.reconcile_missing(live_by)

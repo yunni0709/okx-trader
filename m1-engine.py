@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.3"
+ENGINE_VERSION = "M1-1.4"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -410,6 +410,11 @@ class Engine:
                 "sz": round(sz, 8), "margin_est": round(sz * price * ct / leverage, 2),
                 "notional": round(sz * price * ct, 2), "leverage": leverage,
                 "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5)}
+        min_margin = 20 if plan_name == "beitianmen" else 5
+        if meta["margin_est"] < min_margin:
+            self.log({"action": "open_skip_margin_below_floor", "plan": plan_name,
+                      "inst": inst, "margin_est": meta["margin_est"], "min_margin": min_margin})
+            return False
         try:
             self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
         except OkxError as e:
@@ -424,6 +429,14 @@ class Engine:
                 meta["sz"] = round(sz, 8)
                 meta["notional"] = round(sz * price * ct, 2)
                 meta["margin_est"] = round(meta["notional"] / leverage, 2)
+                # 51004缩量后必须复查保证金下限：INJ上限仅约4张、缩完只剩0.06粉尘仓，
+                # 此前未复查导致粉尘仓反复开/清、污染开仓计数。低于下限直接放弃并冷却30分钟。
+                if meta["margin_est"] < min_margin:
+                    self.st["cooldown_until"][inst] = time.time() + 1800
+                    self.log({"action": "open_skip_51004_below_min_margin", "plan": plan_name,
+                              "inst": inst, "margin_est": meta["margin_est"],
+                              "min_margin": min_margin, "sz": meta["sz"]})
+                    return False
                 self.client.order(self.order_body(inst, side, sz, attach=attach, plan_name=plan_name))
             elif any(c in msg for c in ("51050", "51052", "51053")):
                 # TP/SL 拒单降级：按最新 mark 重建重试；再拒则裸开+algo 补挂；补挂失败立即平仓

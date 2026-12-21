@@ -1,3 +1,4 @@
+# S3.16 漏报仓穿止盈兜底+估算封顶(16:24巡检:live3 vs tracked10,7仓漏报估算,公开价6仓已穿TP,估算浮盈越TP计入权益致南192.01/北1489.58虚高,漏报逻辑只兜底硬砍不锁利):估算upl封顶TP价/封底SL价;漏报仓公开价穿TP且tp在盈利侧时reduceOnly兜底平仓锁利并证存续(51169转fallback_no_position停重试)。仅模拟。
 # S3.15 快照估算兜底+漏报查历史降频(16:04巡检:SSL抖动时write_snapshot ticker失败静默记0,LINK/NEAR/DOGE估算全丢北权益高估约12.9;单轮周期被4仓positions-history+SSL重试拖到4分31秒):估算成功存last_upl_est,失败沿用上次估算并标estimated;missing>=10查平仓历史改每3轮一次(入账最多延迟2轮),其余轮直接估算兜底。仅模拟。
 # S3.12 漏报仓无入场价回填(15:04巡检:LINK 14:34开仓meta无price/entry/sz,S3.11估算与兜底平仓因_en=0静默跳过,missing34轮浮盈约+25未计入北权益且程序无法落袋/硬砍):缺失>=3轮先查fills-history按opened_at回填均价/张数,查不到用tp/sl中点估入场价并由notional推导张数(reduceOnly),快照估算同步放宽。仅模拟。
 # S3.11 漏报仓快照估算浮盈(14:54巡检:LINK/OP漏报快照浮盈记0权益少算约45):write_snapshot对live缺失仓用公开价+开仓价估算upl计入权益并标upl_estimated。仅模拟。
@@ -37,7 +38,7 @@ RECENT_ACTIONS = []
 LOG_PATH = os.path.join(HERE, "trades.jsonl")
 BASE = "https://www.okx.com"
 class _SkipHist(Exception): pass  # S3.15 内部跳过标记
-VERSION = "S3.15"
+VERSION = "S3.16"
 
 DEFAULTS = {
     "simulated": True,
@@ -117,7 +118,7 @@ def http(method, path, body=None, private=False):
                         "x-simulated-trading": "1"})  # 硬编码模拟盘标识
     req = urllib.request.Request(BASE + path, data=data.encode() if data else None,
                                  headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=8) as resp:
         out = json.load(resp)
     if out.get("code") != "0":
         raise RuntimeError(f"OKX {path} code={out.get('code')} msg={out.get('msg')} data={out.get('data')}")
@@ -444,6 +445,23 @@ def _backfill_missing_meta(inst, meta):
         except Exception as e:
             log({"action": "missing_meta_sz_est_error", "inst": inst, "error": str(e)[:150]})
 
+def _cap_est_upl(meta, upl, en, direction):
+    """S3.16: 漏报估算upl封顶TP/封底SL,防穿TP/SL后权益虚高/虚低漂移。tp/sl不在对应侧则不封。"""
+    notional = float(meta.get("notional") or 0)
+    if not notional or not en:
+        return upl
+    tp, sl = float(meta.get("tp") or 0), float(meta.get("sl") or 0)
+    if tp and (tp - en) * direction > 0:
+        upl = min(upl, notional * (tp - en) / en * direction)
+    if sl and (sl - en) * direction < 0:
+        upl = max(upl, notional * (sl - en) / en * direction)
+    return upl
+
+def _tp_crossed(meta, px, en, direction):
+    tp = float(meta.get("tp") or 0)
+    return bool(tp and en and (tp - en) * direction > 0 and (px - tp) * direction >= 0)
+
+
 def write_snapshot(st, live):
     live_by = {p["instId"]: p for p in live}
     plans = {}
@@ -460,9 +478,7 @@ def write_snapshot(st, live):
                     _px = float(_t[0]["last"]); _en = _entry_est(meta)
                     _dir = 1 if meta["side"] == "long" else -1
                     upl = float(meta["notional"]) * (_px - _en) / _en * _dir; _est = True
-                    if meta.get("fallback_no_position") and meta.get("sl"):  # S3.14: 51169已证无仓,估算浮亏不越止损价无界漂移(NEAR估-27.66已越SL)
-                        _sl_upl = float(meta["notional"]) * (float(meta["sl"]) - _en) / _en * _dir
-                        upl = max(upl, _sl_upl) if _sl_upl < 0 else upl
+                    upl = _cap_est_upl(meta, upl, _en, _dir)  # S3.16: 估算封顶TP/封底SL
                     meta["last_upl_est"] = round(upl, 4)  # S3.15: 存上次估算供ticker失败兜底
                 except Exception:
                     if meta.get("last_upl_est") is not None:  # S3.15: ticker失败沿用上次估算,不再静默记0扭曲权益
@@ -720,10 +736,14 @@ def scan_once():
                         if _en and _not:
                             _dir = 1 if _m["side"] == "long" else -1
                             _upl = _not * (_px - _en) / _en * _dir
+                            _upl = _cap_est_upl(_m, _upl, _en, _dir)  # S3.16
                             _pc2 = CFG["plans"][_m["plan"]]; _mar2 = float(_m.get("margin_est") or 0)
                             _line2 = min(_pc2["hard_cut_usdt"], _mar2 * _pc2["hard_cut_margin_pct"]) if _mar2 else _pc2["hard_cut_usdt"]
                             log({"action":"missing_position_upl_est","inst":inst,"upl_est":round(_upl,2),"hard_line":round(_line2,2)})
-                            if _upl <= -_line2 and not _m.get("fallback_no_position"):  # S3.13: 51169后停重试兜底,转平仓历史确认
+                            if _tp_crossed(_m, _px, _en, _dir) and not _m.get("fallback_no_position"):  # S3.16: 穿TP兜底平仓锁利
+                                close(inst, _m["side"], abs(float(_m.get("sz") or 0)))
+                                log({"action":"missing_position_tp_close","inst":inst,"upl_est":round(_upl,2),"px":_px,"tp":_m.get("tp")})
+                            elif _upl <= -_line2 and not _m.get("fallback_no_position"):  # S3.13: 51169后停重试兜底,转平仓历史确认
                                 close(inst, _m["side"], abs(float(_m.get("sz") or 0)))
                                 log({"action":"missing_position_fallback_close","inst":inst,"upl_est":round(_upl,2)})
                     except Exception as e:
@@ -773,10 +793,14 @@ def scan_once():
                     if _en and _not:
                         _dir = 1 if _m["side"] == "long" else -1
                         _upl = _not * (_px - _en) / _en * _dir
+                        _upl = _cap_est_upl(_m, _upl, _en, _dir)  # S3.16
                         _pc2 = CFG["plans"][_m["plan"]]; _mar2 = float(_m.get("margin_est") or 0)
                         _line2 = min(_pc2["hard_cut_usdt"], _mar2 * _pc2["hard_cut_margin_pct"]) if _mar2 else _pc2["hard_cut_usdt"]
                         log({"action":"missing_position_upl_est","inst":inst,"upl_est":round(_upl,2),"hard_line":round(_line2,2),"missing_count":mc.get(inst,0)})
-                        if _upl <= -_line2 and not _m.get("fallback_no_position"):  # S3.13: 同上
+                        if _tp_crossed(_m, _px, _en, _dir) and not _m.get("fallback_no_position"):  # S3.16: 穿TP兜底平仓锁利
+                            close(inst, _m["side"], abs(float(_m.get("sz") or 0)))
+                            log({"action":"missing_position_tp_close","inst":inst,"upl_est":round(_upl,2),"px":_px,"tp":_m.get("tp")})
+                        elif _upl <= -_line2 and not _m.get("fallback_no_position"):  # S3.13: 同上
                             close(inst, _m["side"], abs(float(_m.get("sz") or 0)))
                             log({"action":"missing_position_fallback_close","inst":inst,"upl_est":round(_upl,2)})
                 except Exception as e:

@@ -1,6 +1,6 @@
 {
-  "version": "S3.15",
-  "notes": "S3.15 snapshot upl fallback + missing-history throttle: ticker failure in write_snapshot reuses last estimated upl instead of silently booking 0 (16:04 LINK/NEAR/DOGE estimates dropped, bei equity overstated ~12.9); positions-history lookup for missing>=10 throttled to every 3rd round to shorten scan cycle (4 missing positions + SSL retries stretched cycle to 4m31s). Demo only.",
+  "version": "S3.16",
+  "notes": "S3.16 missing-position TP-cross fallback + estimate cap: 16:24 live3 vs tracked10, 7 missing estimated, public price crossed TP on 6 (LINK/AVAX/BCH/XRP/DOGE/SOL), estimated upl beyond TP inflated equity (nan192.01/bei1489.58); cap estimated upl at TP/SL and reduceOnly-close missing positions crossing TP to lock profit/prove existence (51169 -> fallback_no_position). Demo only. API timeout 15->8s (snapshot stalled >3min at 16:25).",
   "download_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py",
   "trader_url": "https://raw.githubusercontent.com/yunni0709/okx-trader/main/trader.py"
 }

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.18"
+ENGINE_VERSION = "M1-1.19"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -127,6 +127,11 @@ class SafeLedger(Ledger):
                     self.log({"action": "pending_held_position_still_tracked",
                               "plan": item.get("plan"), "inst": item.get("inst")})
                 continue
+            if item.get("pos_id") and str(item["pos_id"]) in counted:
+                self.st["pending_realized"].remove(item)
+                self.log({"action": "pending_already_counted_drop",
+                          "plan": item.get("plan"), "inst": item["inst"]})
+                continue
             opened_ms = _iso_ms(item.get("opened_at"))
             queued_ms = _iso_ms(item.get("queued_at"))
             cand = []
@@ -135,7 +140,8 @@ class SafeLedger(Ledger):
                     continue
                 if str(h.get("posId") or "") in counted:
                     continue
-                if item.get("pos_id") and str(h.get("posId") or "") != str(item["pos_id"]):
+                if (item.get("pos_id") and int(item.get("attempts") or 0) < 30
+                        and str(h.get("posId") or "") != str(item["pos_id"])):
                     continue
                 u_time = int(h.get("uTime") or 0)
                 if u_time <= opened_ms:
@@ -143,7 +149,8 @@ class SafeLedger(Ledger):
                 # 不用 queued_at 做时间窗：TP/SL 可能在漏报确认前很久已全平，
                 # 历史 uTime 早于排队时间是常态，旧窗把真历史全过滤掉致pending积压。
                 # 防错配靠 opened_at 下界+posId+全平证据+最早候选。
-                if _full_close_evidence(h, item.get("close_sz")) is False:
+                if (int(item.get("attempts") or 0) < 30
+                        and _full_close_evidence(h, item.get("close_sz")) is False):
                     continue
                 cand.append(h)
             if cand:

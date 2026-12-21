@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M1-1.43"
+ENGINE_VERSION = "M1-1.44"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -14,6 +14,15 @@ from .ledger import Ledger
 from . import updater as _updater_module
 from .updater import Updater
 _updater_module.VERSION = ENGINE_VERSION  # 防更新后仍与旧包版本比对、每分钟重复重启
+def _validate_update_payload_m2(payload):
+    if not isinstance(payload, dict): return False, "payload not dict"
+    v=str(payload.get("version") or ""); url=payload.get("trader_url") or ""
+    if not v: return False, "missing version"
+    if not url.startswith("https://"): return False, "missing/invalid trader_url"
+    if not (v.startswith("M1-") or v.startswith("M2-")) or "m1-engine.py" not in url:
+        return False, "not an M1/M2 engine update"
+    return True, "ok"
+_updater_module.validate_update_payload = _validate_update_payload_m2  # M1-1.44桥接:放行M2-2.0
 
 # M1-1.5 南仓扩池+冷却缩短（用户授权云泥判断）：南池6→10个主流币，
 # 新增 TRX/DOT/ATOM/UNI（与北池不重叠；BTC/ETH 历史拖累且波动低不加）。
@@ -1255,7 +1264,7 @@ class Engine:
         return self.updater.maybe_update()
     def apply_update(self, payload, code, target=None):
         version = str((payload or {}).get("version") or "")
-        if version.startswith("M1-"):
+        if version.startswith(("M1-","M2-")):
             marker = f'ENGINE_VERSION = "{version}"'.encode()
             if marker not in (code or b""):
                 self.log({"action": "update_version_mismatch_rollback",

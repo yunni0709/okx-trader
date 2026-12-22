@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.2"
+ENGINE_VERSION = "M3A-1.3"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -120,6 +120,52 @@ def m3_effective_score(sig):
 def m3_min_score_for_coin(coin, min_score):
     # BTC/ETH波动低,信号尺度小:门槛适配至0.0012地板,其余0.0025
     return min(float(min_score), 0.0012) if coin in M3_PRIORITY_COINS else float(min_score)
+
+# M3A-1.3 DOT裸仓根源(2026-12-22 13:24):记录入场0.5439 vs live
+# avgPx0.569偏离4.6%,attach SL0.5465低于mark0.56,补挂51302,
+# abort平仓零成交裸仓隔离。根源类:保护价按陈旧信号价算,不按
+# live均价/mark;偏离无熔断;abort不成交无暂停开仓字段。
+# 不变量:保护价恒按live avgPx重算且SL恒在mark外侧;入场偏离
+# >max(0.8%,SL距离)恒熔断隔离;裸仓隔离未清恒暂停新开仓。
+def protection_prices_live(side, avg_px, mark_px, tp_pct, sl_pct, tick=0):
+    avg=float(avg_px or 0); mark=float(mark_px or 0) or avg
+    if avg<=0: return 0.0,0.0
+    buf=max(float(tick or 0)*2, mark*0.0005)
+    if side=="long":
+        sl=min(avg*(1-float(sl_pct)), mark-buf)
+        tp=max(avg*(1+float(tp_pct)), mark+buf)
+    else:
+        sl=max(avg*(1+float(sl_pct)), mark+buf)
+        tp=min(avg*(1-float(tp_pct)), mark-buf)
+    return tp,sl
+
+def entry_deviation_breaker(intended_px, live_avg_px, sl_pct=0):
+    intended=float(intended_px or 0); live=float(live_avg_px or 0)
+    if intended<=0 or live<=0: return False,0.0
+    dev=abs(live-intended)/intended
+    return dev>max(0.008,float(sl_pct or 0)),dev
+
+def naked_quarantine_items(positions):
+    out=[]
+    for inst,meta in (positions or {}).items():
+        if meta.get("quarantine") and (meta.get("naked") or meta.get("protection_failed")):
+            out.append({"inst":inst,"plan":meta.get("plan"),"side":meta.get("side"),
+                "reason":meta.get("quarantine_reason") or "no_protection_abort",
+                "since":meta.get("quarantine_since"),
+                "attempts":int(meta.get("quarantine_attempts") or 0),
+                "entry_px":meta.get("price"),"live_avg_px":meta.get("live_avg_px"),
+                "deviation_pct":meta.get("entry_deviation_pct"),
+                "paused_open":True})
+    return out
+
+def plan_coins_whitelist10(plan_coins):
+    seen=[]
+    for c in list(M3_PRIORITY_COINS)+list(plan_coins or []):
+        if c in M3_WHITELIST_SET and c not in seen: seen.append(c)
+    for c in M3_WHITELIST:
+        if c not in seen: seen.append(c)
+    return seen
+
 M3_MAX_POSITIONS = 3
 M3_MAX_CORE = 2
 M3_MAX_PROBE = 1
@@ -3652,6 +3698,28 @@ class Engine:
             return 0, 0.0
 
     def place_algo_protection(self, inst, meta, allow_loosen=True):
+        # M3A-1.3保护价恒按live avgPx/mark重算(DOT SL低于mark
+        # 51302根源):查不到live才用meta价,SL恒在mark外侧。
+        try:
+            _live=self.client.positions(inst) or []
+            if _live:
+                _avg=float(_live[0].get("avgPx") or 0)
+                _mark=float(_live[0].get("markPx") or 0) or self.mark_px(inst)
+                if _avg>0:
+                    _sl_pct=float(meta.get("m3_sl_pct") or 0.0045)
+                    _tp_pct=max(_sl_pct*1.8,0.006,
+                                float(meta.get("atr_pct") or 0)*1.5)
+                    _tick=float(self.instrument(inst)["tickSz"])
+                    _tp,_sl=protection_prices_live(meta["side"],_avg,_mark,
+                                                  _tp_pct,_sl_pct,_tick)
+                    if _tp>0 and _sl>0:
+                        meta["tp"],meta["sl"]=_tp,_sl
+                        meta["live_avg_px"]=_avg
+                        if not meta.get("breakeven_locked"):
+                            meta["price"]=meta["entry"]=_avg
+        except Exception as e:
+            self.log({"action":"protection_live_reprice_failed","inst":inst,
+                      "error":str(e)[:120]})
         # M2-2.20恒先撤旧保护再挂新:单份保护不变量,防收养/保本/
         # 收紧多路径叠加全量algo占用reduce-only额度堵死平仓。
         self.cancel_pending_algos(inst, "replace_protection")
@@ -3702,6 +3770,29 @@ class Engine:
         保护单成立。查不到先补挂standalone,补挂失败返回False由
         调用方立即abort平仓,绝不裸仓持有。查询异常不误杀(补挂
         路径会先撤旧再挂,失败才abort)。"""
+        # M3A-1.3入场偏离熔断:live均价偏离记录价>max(0.8%,SL距)
+        # =陈旧价下单/跳空,恒隔离裸仓暂停开仓,不带病持有。
+        try:
+            _live=self.client.positions(inst) or []
+            if _live:
+                _avg=float(_live[0].get("avgPx") or 0)
+                _brk,_dev=entry_deviation_breaker(
+                    meta.get("price"),_avg,meta.get("m3_sl_pct"))
+                meta["live_avg_px"]=_avg or meta.get("live_avg_px")
+                meta["entry_deviation_pct"]=round(_dev,6)
+                if _brk:
+                    meta.update(quarantine=True,naked=True,
+                        protection_failed=True,
+                        quarantine_reason="entry_deviation_breaker",
+                        quarantine_since=meta.get("quarantine_since") or now_iso())
+                    self.log({"action":"naked_deviation_breaker","inst":inst,
+                        "plan":meta.get("plan"),"intended_px":meta.get("price"),
+                        "live_avg_px":_avg,"deviation_pct":round(_dev,6),
+                        "paused_open":True})
+                    return False
+        except Exception as e:
+            self.log({"action":"deviation_check_failed","inst":inst,
+                      "error":str(e)[:120]})
         try:
             for _try in range(2):
                 algos = []
@@ -3754,7 +3845,11 @@ class Engine:
                           "amount_status": "待对账",
                           "close_evidence": "51169_no_position"})
             else:
-                meta["quarantine"] = True
+                meta.update(quarantine=True,naked=True,
+                    protection_failed=True,
+                    quarantine_reason="abort_close_unfilled",
+                    quarantine_since=meta.get("quarantine_since") or now_iso(),
+                    quarantine_attempts=int(meta.get("quarantine_attempts") or 0)+1)
                 meta["quarantine_close_retry_ts"] = 0
                 self.log({"action": "open_abort_close_failed",
                           "plan": plan_name, "inst": inst, "side": side,
@@ -3805,6 +3900,11 @@ class Engine:
         if not _trend_ok:
             self.log({"action": "open_skip_m3_trend", "plan": plan_name,
                       "inst": inst, "why": _trend_why})
+            return False
+        _naked=naked_quarantine_items(self.st.get("positions") or {})
+        if _naked and all(q["inst"]!=inst for q in _naked):
+            self.log({"action":"open_skip_naked_quarantine_pause",
+                      "plan":plan_name,"inst":inst,"naked":_naked})
             return False
         if not m3_whitelist_ok(inst):  # 白名单终闸:探针/豁免/轮动直达全挡
             self.log({"action": "open_skip_not_whitelisted_m3",
@@ -4029,7 +4129,11 @@ class Engine:
                                           "close_evidence": "51169_no_position"})
                             else:
                                 # 平不掉:保留跟踪+隔离,manage强平退避重试
-                                meta["quarantine"] = True
+                                meta.update(quarantine=True,naked=True,
+                                    protection_failed=True,
+                                    quarantine_reason="abort_close_unfilled",
+                                    quarantine_since=meta.get("quarantine_since") or now_iso(),
+                                    quarantine_attempts=int(meta.get("quarantine_attempts") or 0)+1)
                                 meta["quarantine_close_retry_ts"] = 0
                                 self.log({"action": "open_abort_close_failed",
                                           "plan": plan_name, "inst": inst,
@@ -5262,19 +5366,19 @@ class Engine:
         _idle_scan_n, _waive_seen, _idle_margin_factor = fee_idle_terms(
             self.fee_throttle(plan_name, eq_est)[2]["tier"], slots)
         if plan_name == "beitianmen" and scan:
-            plan_coins = [r["coin"] for r in scan[:_idle_scan_n]] + [
-                c for c in plan["coins"] if c not in [r["coin"] for r in scan[:_idle_scan_n]]]
+            plan_coins = plan_coins_whitelist10(
+                [r["coin"] for r in scan[:_idle_scan_n]] + list(plan["coins"]))
         elif plan_name == "nantianmen":
             opp = south_opportunity_coins(scan, slots)
-            plan_coins = list(M3_PRIORITY_COINS) + [c for c in list(plan["coins"]) + opp
-                                                if c not in M3_PRIORITY_COINS]
+            # M3A-1.3 plan_coins恒白名单10,BTC/ETH优先,opp仅白名单内
+            plan_coins = plan_coins_whitelist10(list(plan["coins"]) + opp)
             if slots <= 0 and opp:
                 self._south_opportunity_rotate(live_by, opp)
                 self._open_idle_diag(plan_name, "slots_full_rotate_check",
                                      slots=slots, held=len(held),
                                      budget=open_budget_audit(deadline_ts, time.time())); return
         else:
-            plan_coins = plan["coins"]
+            plan_coins = plan_coins_whitelist10(plan["coins"])
         if slots <= 0:
             self._open_idle_diag(plan_name, "slots_full",
                                  slots=slots, held=len(held),
@@ -5825,6 +5929,10 @@ class Engine:
                                  "m3_kind": meta.get("m3_kind"),
                                  "planned_risk": meta.get("planned_risk"),
                                  "risk_budget": meta.get("risk_budget"),
+                                 "naked": bool(meta.get("naked")),
+                                 "quarantine": bool(meta.get("quarantine")),
+                                 "quarantine_reason": meta.get("quarantine_reason"),
+                                 "entry_deviation_pct": meta.get("entry_deviation_pct"),
                                  "opened_at": meta.get("opened_at")})
                 else:
                     rows.append({"inst": inst, "side": meta["side"], "source": "unverified",
@@ -5837,6 +5945,10 @@ class Engine:
                                  "m3_kind": meta.get("m3_kind"),
                                  "planned_risk": meta.get("planned_risk"),
                                  "risk_budget": meta.get("risk_budget"),
+                                 "naked": bool(meta.get("naked")),
+                                 "quarantine": bool(meta.get("quarantine")),
+                                 "quarantine_reason": meta.get("quarantine_reason"),
+                                 "entry_deviation_pct": meta.get("entry_deviation_pct"),
                                  "opened_at": meta.get("opened_at")})
             _disabled = plan_name == M3_DISABLED_PLAN
             _counts = m3_slot_terms(self.st["positions"], "core")[2] \
@@ -5929,8 +6041,15 @@ class Engine:
                 "pending_est_loss_by_inst": pending_conservative_loss(self.st)[1],
                 "loser_cooldowns": loser_cooldown_summary(self.st),
                 "whitelist": list(M3_WHITELIST),
+                "naked_quarantine": naked_quarantine_items(
+                    self.st.get("positions") or {}),
+                "paused_open_reason": ("naked_quarantine"
+                    if naked_quarantine_items(self.st.get("positions") or {})
+                    else None),
                 "paused_open": bool(self._stop_active()
                                     or self._m3_reset_pending_block()
+                                    or naked_quarantine_items(
+                                        self.st.get("positions") or {})
                                     or getattr(self, "paused_open", False)),
                 "close_only": bool(self._stop_active()
                                    or self._m3_reset_pending_block()

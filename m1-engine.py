@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3-3.0"
+ENGINE_VERSION = "M2-2.31"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -19,10 +19,10 @@ def _validate_update_payload_m2(payload):
     v=str(payload.get("version") or ""); url=payload.get("trader_url") or ""
     if not v: return False, "missing version"
     if not url.startswith("https://"): return False, "missing/invalid trader_url"
-    if not (v.startswith("M1-") or v.startswith("M2-") or v.startswith("M3-")) or "m1-engine.py" not in url:
-        return False, "not an M1/M2/M3 engine update"
+    if not re.match(r"^M\d+-", v) or "m1-engine.py" not in url:
+        return False, "not an M engine update"
     return True, "ok"
-_updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
+_updater_module.validate_update_payload = _validate_update_payload_m2  # M2-2.31桥接:通用M数字-前缀,放行M3等后续轮次
 
 # M2-2.29停机版(用户2026-12-22 10:58明确下令全部停止、平仓)。
 # 不变量:STOP_ALL恒True,启动/每轮取消全部algo保护、全平南北所有
@@ -30,12 +30,8 @@ _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地u
 # 三闸),不管理/不加仓/不落袋;pending/history入账保留继续对账,
 # snapshot恒stopped=True/paused_open=True/close_only=True。平仓失败
 # 保留跟踪30秒后重试,绝不假平清账。恢复交易须新版本显式解除。
-# M3-3.0新轮(用户2026-12-22下令):本金200目标230失败线175,
-# 今晚24:00截止。STOP_ALL硬停机仅因M3新轮解除;一键control.json
-# 保留,旧control命令在M3归档时清基线,新命令即时全平。
-# 单计划:南仓槽位nantianmen承载M3,北仓beitianmen禁用零仓。
-STOP_ALL = False
-STOP_REASON = None
+STOP_ALL = True
+STOP_REASON = "user_order_stop_all_2026-12-22"
 # M2-2.30一键全平停开(用户2026-12-22 11:00下令:叫停时操控电脑
 # 点按钮全平,不等版本更新)。根源:停机只能靠推新版本,更新通道
 # 最快也要分钟级且只换engine单文件,GUI按钮根本不在更新通道内。
@@ -57,31 +53,6 @@ def write_control_command(action, source="gui_button", path=None):
            "nonce": uuid.uuid4().hex}
     atomic_write_json(path, cmd)
     return cmd
-
-# ---- M3-3.0 硬闸常量(全路径共用,不得各路径自定口径) ----
-M3_ROUND = "M3"
-M3_PLAN = "nantianmen"
-M3_DISABLED_PLAN = "beitianmen"
-M3_INITIAL = 200.0
-M3_TARGET = 230.0
-M3_FAIL_LINE = 175.0
-M3_DERISK_EQ = 185.0
-M3_STOP_OPEN_EQ = 180.0
-M3_PROTECT_EQ = 220.0
-M3_CORE_COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LTC"]
-M3_BANNED_COINS = {"ASTS"}
-M3_MAX_POSITIONS = 3
-M3_MAX_CORE = 2
-M3_MAX_PROBE = 1
-M3_CORE_RISK = 3.0
-M3_PROBE_RISK = 1.5
-M3_TOTAL_RISK = 6.0
-M3_FEE_1H_REAL_CAP = 2.0
-# 2026-12-22 24:00 Asia/Shanghai == 2026-12-23 00:00 +08:00
-M3_DEADLINE_ISO = "2026-12-23T00:00:00+08:00"
-M3_DEADLINE_TS = datetime.datetime(
-    2026, 12, 23, 0, 0,
-    tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
 # M2-2.28闪开闪平/亏损冷却满额重开(10:34巡检:北NEAR10:30:19
 # 开空25x保证金114.92,1m_mom+0.00093逆空,2秒crash_de_risk
 # 浮亏-11.97破线11.51,6秒平仓入账-4.1881真实费2.8791占69%;
@@ -317,16 +288,6 @@ PLANS["nantianmen"]["coins"] = [c for c in PLANS["nantianmen"]["coins"] if c != 
 MAJOR_COINS = {"BTC", "ETH"}
 PLANS["nantianmen"]["coins"] += ["BTC", "ETH"]
 NAN_COINS.update(MAJOR_COINS)
-# M3口径覆盖旧南仓参数:200->230/175,最多3仓,核心池为主流大币。
-# 机会币只走扫盘探针槽(见_open_plan),ASTS恒禁。北仓参数保留
-# 仅供旧纯函数回归,运行路径恒禁用/零仓(snapshot/equity/open闸)。
-PLANS["nantianmen"].update(initial=M3_INITIAL, target=M3_TARGET,
-    fail_line=M3_FAIL_LINE, max_positions=M3_MAX_POSITIONS,
-    coins=list(M3_CORE_COINS), budget_floor=120, deploy_pct=0.60,
-    max_margin=40, add_cap=40, leverage=35, strong_leverage=35,
-    open_cap_hour=16, pocket_quarter_pct=0.12, pocket_min_peak=1.5,
-    hard_cut_usdt=6.0, hard_cut_pct=0.20)
-NAN_COINS.clear(); NAN_COINS.update(M3_CORE_COINS)
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
 # 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
@@ -345,7 +306,7 @@ def rank_universe(tickers, exclude_coins):
         if not inst.endswith("-USDT-SWAP"):
             continue
         coin = inst.split("-")[0]
-        if coin in exclude_coins or coin in STOCK_TOKENS or coin in M3_BANNED_COINS:
+        if coin in exclude_coins or coin in STOCK_TOKENS:
             continue
         try:
             last, op = float(r["last"]), float(r["open24h"])
@@ -543,8 +504,7 @@ def south_opportunity_coins(scan, slots):
     空槽<3保持前6/3%,满仓轮动口径不变,不抢北仓正常候选。"""
     n, chg_min = (12, 0.02) if slots >= 3 else (6, 0.03)
     return [r["coin"] for r in (scan or [])[:n]
-            if r.get("coin") not in M3_BANNED_COINS
-            and abs(float(r.get("chg24h") or 0)) >= chg_min]
+            if abs(float(r.get("chg24h") or 0)) >= chg_min]
 
 def notional_cap_for(plan_name, coin=None):
     """单仓名义帽全路径共用:南1400/北3000,南大币700。"""
@@ -764,17 +724,8 @@ def fail_line_guard_terms(equity, plan_name):
     (2仓x0.35)/<=90谨慎(3仓x0.6);北300:330/375/450同理。
     返回(mode,margin_factor,max_positions,score_mult,margin_cap_pct)。
     margin_cap_pct=存量总保证金占权益上限,超限trim最差仓。"""
-    eq = float(equity or 0)
-    if plan_name == M3_PLAN:
-        # M3分档:<=180停开/<=185降仓(最多2仓保证金x0.5门槛x1.5)/
-        # 其余正常3仓。175全平归terminal/fail-line,不在此降仓。
-        if eq <= M3_STOP_OPEN_EQ:
-            return ("stop", 0.0, 0, 99.0, 0.50)
-        if eq <= M3_DERISK_EQ:
-            return ("derisk", 0.5, 2, 1.5, 0.50)
-        return ("normal", 1.0, M3_MAX_POSITIONS, 1.0, 9.99)
     plan = PLANS[plan_name]
-    fail = float(plan["fail_line"])
+    eq = float(equity or 0); fail = float(plan["fail_line"])
     ratio = eq / fail if fail > 0 else 99.0
     if ratio <= 1.10:
         return ("stop", 0.0, 0, 99.0, 0.50)
@@ -783,163 +734,6 @@ def fail_line_guard_terms(equity, plan_name):
     if ratio <= 1.50:
         return ("caution", 0.6, 3, 1.5, 0.75)
     return ("normal", 1.0, int(plan["max_positions"]), 1.0, 9.99)
-
-# ---- M3-3.0 纯函数硬闸 ----
-def m3_kind_for_coin(coin, sig=None):
-    """核心币=core;机会币/输家探针/豁免小仓=probe。"""
-    sig = sig or {}
-    if coin not in M3_CORE_COINS:
-        return "probe"
-    if sig.get("loser_probe") or sig.get("cooldown_exempt") \
-            or sig.get("coin_4h_cap_exempt"):
-        return "probe"
-    return "core"
-
-def m3_sl_pct(atr_pct):
-    """ATR止损距离:1ATR,地板0.35%防噪声,帽2%防跳空失控仓。"""
-    return min(max(float(atr_pct or 0), 0.0035), 0.02)
-
-def m3_leverage_cap(sl_pct, tier_lev=None):
-    """杠杆反推:止损亏损<=25%保证金(sl*lev<=0.25),且<=35。"""
-    cap = int(0.25 / float(sl_pct)) if sl_pct else 35
-    cap = max(5, min(35, cap))
-    return min(cap, int(tier_lev)) if tier_lev else cap
-
-def m3_equity_band(equity):
-    eq = float(equity or 0)
-    if eq >= M3_TARGET: return "target"
-    if eq >= M3_PROTECT_EQ: return "protect"
-    if eq <= M3_FAIL_LINE: return "fail"
-    if eq <= M3_STOP_OPEN_EQ: return "stop_open"
-    if eq <= M3_DERISK_EQ: return "derisk"
-    return "normal"
-
-def m3_risk_budget(kind, equity=None):
-    """单笔最大亏损帽:核心3U/探针1.5U;220守利润与185降仓减半。"""
-    base = M3_CORE_RISK if kind == "core" else M3_PROBE_RISK
-    band = m3_equity_band(equity) if equity is not None else "normal"
-    if band in ("protect", "derisk"):
-        base *= 0.5
-    return round(base, 4)
-
-def m3_position_risk(meta, notional=None):
-    """单仓计划风险:优先meta.planned_risk(开仓/加仓/落袋同步缩放),
-    缺失按名义*(SL距+往返费率0.1%)估算,绝不记0低估总风险。"""
-    meta = meta or {}
-    if notional is None and meta.get("planned_risk") is not None:
-        return round(float(meta["planned_risk"] or 0), 4)
-    notional = float(notional if notional is not None
-                     else meta.get("notional") or 0)
-    sl = float(meta.get("m3_sl_pct") or meta.get("sl_pct") or 0.0035)
-    return round(abs(notional) * (sl + 2 * TAKER_FEE_RATE), 4)
-
-def m3_total_risk(positions, exclude_inst=None):
-    return round(sum(m3_position_risk(m) for i, m in (positions or {}).items()
-                     if i != exclude_inst), 4)
-
-def m3_slot_terms(positions, kind):
-    """最多3仓:核心<=2、探针<=1。返回(ok,reason,counts)。"""
-    counts = {"core": 0, "probe": 0}
-    for inst, meta in (positions or {}).items():
-        k = (meta or {}).get("m3_kind") or m3_kind_for_coin(inst.split("-")[0])
-        counts[k if k in counts else "probe"] += 1
-    total = counts["core"] + counts["probe"]
-    if total >= M3_MAX_POSITIONS:
-        return False, "m3_total_slots_full", counts
-    if kind == "core" and counts["core"] >= M3_MAX_CORE:
-        return False, "m3_core_slots_full", counts
-    if kind == "probe" and counts["probe"] >= M3_MAX_PROBE:
-        return False, "m3_probe_slots_full", counts
-    return True, "", counts
-
-def m3_sizing(coin, sig, positions, equity=None):
-    """ATR反推名义额:名义*(SL距+往返费)<=单笔帽且总风险<=6U。
-    开仓/轮动后开仓/探针共用;加仓走m3_add_terms同口径。"""
-    sig = sig or {}
-    kind = m3_kind_for_coin(coin, sig)
-    sl = m3_sl_pct(sig.get("atr_pct"))
-    existing = m3_total_risk(positions)
-    budget = min(m3_risk_budget(kind, equity), M3_TOTAL_RISK - existing)
-    out = {"kind": kind, "sl_pct": sl, "existing_risk": existing,
-           "risk_budget": round(max(budget, 0.0), 4),
-           "leverage_cap": m3_leverage_cap(sl)}
-    if coin in M3_BANNED_COINS:
-        return {**out, "ok": False, "reason": "m3_banned_coin",
-                "max_notional": 0.0}
-    if budget < 0.6:
-        return {**out, "ok": False, "reason": "m3_total_risk_cap",
-                "max_notional": 0.0}
-    max_notional = min(budget / (sl + 2 * TAKER_FEE_RATE),
-                       notional_cap_for(M3_PLAN, coin))
-    planned = max_notional * (sl + 2 * TAKER_FEE_RATE)
-    return {**out, "ok": True, "reason": "",
-            "max_notional": round(max_notional, 4),
-            "planned_risk": round(planned, 4),
-            "total_risk_after": round(existing + planned, 4)}
-
-def m3_add_terms(meta, current_notional, add_notional, positions,
-                 equity=None):
-    """加仓后整仓风险仍<=单笔帽且总风险<=6U;220/185/费用闸由
-    调用方禁加。返回(ok,max_add_notional,whole_risk_after)。"""
-    meta = meta or {}
-    kind = meta.get("m3_kind") or "core"
-    sl = float(meta.get("m3_sl_pct") or meta.get("sl_pct") or 0.0035)
-    rate = sl + 2 * TAKER_FEE_RATE
-    cap = m3_risk_budget(kind, equity)
-    others = m3_total_risk(positions, exclude_inst=meta.get("_inst"))
-    # others含本仓旧风险时以整仓新风险替换:总帽房间=6-他人风险
-    room_total = M3_TOTAL_RISK - max(0.0, others - m3_position_risk(meta))
-    whole_cap_notional = min(cap, room_total) / rate if rate else 0.0
-    max_add = max(0.0, whole_cap_notional - float(current_notional or 0))
-    whole_after = (float(current_notional or 0)
-                   + min(float(add_notional or 0), max_add)) * rate
-    return max_add > 0, round(max_add, 4), round(whole_after, 4)
-
-def m3_fee_1h_real(st, now=None):
-    """近1h真实手续费(仅fee_source=real事件,推算不计)。"""
-    now = now or time.time()
-    return round(sum(float(a or 0) for t, a in
-                     (st.get("fee_events_real") or {}).get(M3_PLAN, [])
-                     if now - float(t or 0) < 3600), 4)
-
-def m3_fee_gate_ok(st, now=None):
-    return m3_fee_1h_real(st, now) <= M3_FEE_1H_REAL_CAP
-
-def m3_deadline_passed(now=None):
-    return (now or time.time()) >= M3_DEADLINE_TS
-
-def m3_trend_ok(sig):
-    """逆1H不开(逆向>0.02%即挡)、逆1m动量不开(>=0.04%挡,
-    强于旧减半闸)。返回(ok,reason)。"""
-    sig = sig or {}
-    sign = 1 if sig.get("side") == "long" else -1
-    if sign * float(sig.get("trend_1h") or 0) < -0.0002:
-        return False, "against_1h_m3"
-    mom = float((sig.get("mtf") or {}).get("1m_mom") or 0)
-    if -sign * mom >= 0.0004:
-        return False, "adverse_1m_momentum_m3"
-    return True, ""
-
-def m3_rotate_terms(sig, weak_notional=0.0):
-    """轮动目标预期(探针名义*1ATR)须覆盖2倍往返费
-    (新仓往返费+旧仓平仓费)。返回(ok,expected,cost2x)。"""
-    coin = str((sig or {}).get("inst") or "").split("-")[0]
-    terms = m3_sizing(coin, sig, {})
-    notional = float(terms.get("max_notional") or 0)
-    expected = notional * float((sig or {}).get("atr_pct") or 0)
-    roundtrip_fee = notional * 2 * TAKER_FEE_RATE \
-        + abs(float(weak_notional or 0)) * TAKER_FEE_RATE
-    return (bool(terms.get("ok")) and expected >= 2 * roundtrip_fee,
-            round(expected, 4), round(2 * roundtrip_fee, 4))
-
-def m3_hard_cut_terms(upl, meta, age_s=None):
-    """硬砍仅灾难线:浮亏>=预定风险2倍。正常退出靠ATR止损/
-    趋势失效;新仓60s尖峰未达灾难线不砍。返回(砍,线)。"""
-    meta = meta or {}
-    planned = float(meta.get("planned_risk") or 0) or \
-        m3_position_risk(meta)
-    line = max(2 * planned, 0.0)
-    return bool(line and float(upl or 0) <= -line), round(line, 4)
 
 def _register_rotate_cooldown(st, inst, plan, side=None,
                               reason="weak_rotate", now=None, pnl=None):
@@ -1741,20 +1535,17 @@ class Engine:
         self._cache_lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._scan_cache = (0, [])
-        # M3:STOP_ALL已解除;停开仅因一键control/终局/归档未完成。
-        self.paused_open = False
-        self.close_only = False
-        self.stopped = False
+        self.paused_open = True       # M2-2.29停机:恒停开
+        self.close_only = True        # M2-2.29停机:只平仓
+        self.stopped = True
+        self.st["stopped"] = True
+        self.st.setdefault("stopped_at", now_iso())
+        self.st["stop_reason"] = STOP_REASON
         # M2-2.30一键全平控制通道:state持久化+control.json双存
         self.control_path = os.path.join(HERE, CONTROL_FILENAME)
         self.control_stop = bool(self.st.get("control_stop"))
         self._control_mtime = 0.0
         self._poll_control()  # 启动即读:停机命令跨重启不丢
-        if self._stop_active() or self._m3_reset_pending_block():
-            self.paused_open = True; self.close_only = True
-            self.stopped = bool(self._stop_active())
-        if not self._stop_active():
-            self.st["stopped"] = False
         self.running = False
         self._stop = threading.Event()
         self.last_snapshot = None
@@ -1762,17 +1553,8 @@ class Engine:
                                getattr(cfg, "update_check_seconds", 60))
 
     def _stop_active(self):
-        """有效停机=硬停机/一键控制/M3终局(目标/失败/截止)。"""
-        return bool(STOP_ALL or getattr(self, "control_stop", False)
-                    or (getattr(self, "st", {}) or {}).get("m3_terminal_stop"))
-
-    def _m3_reset_pending_block(self):
-        """M2旧状态未归档重置前fail-closed不开仓(归档失败同理)。
-        全新/测试状态无M2标记不误挡;归档成功后m3_reset_done放行。"""
-        st = getattr(self, "st", {}) or {}
-        return bool(not st.get("m3_reset_done") and (
-            st.get("m2_reset_done") or st.get("stopped")
-            or st.get("control_stop") or st.get("m2_started_at")))
+        """有效停机=硬停机STOP_ALL或一键控制停机,任一成立恒停开全平。"""
+        return bool(STOP_ALL or getattr(self, "control_stop", False))
 
     def request_stop_all(self, source="gui_button"):
         """GUI按钮同进程直达:写control文件(跨重启)+立即置位本轮响应。"""
@@ -1829,8 +1611,7 @@ class Engine:
         if action == CONTROL_RESUME_ACTION:
             if nonce:
                 self.st["control_consumed_nonce"] = nonce
-            if STOP_ALL or self.st.get("m3_terminal_stop"):
-                # resume只解除一键停机,绝不解除硬停机/M3终局
+            if STOP_ALL:  # resume绝不解除硬停机
                 self.log({"action": "control_resume_ignored_stop_all",
                           "source": cmd.get("source")})
                 return False
@@ -1908,7 +1689,7 @@ class Engine:
             except (TypeError, ValueError):
                 continue
             _inst, _reason = _r["inst"], str(_r.get("reason") or "")
-            if _reason in ("m2_reset_close_all", "m3_reset_close_all"):
+            if _reason == "m2_reset_close_all":
                 continue
             if _inst in (self.st.get("positions") or {}):
                 continue
@@ -1967,20 +1748,6 @@ class Engine:
                 _ev=self.st.setdefault("fee_events",{}).setdefault(obj["plan"],[])
                 _ev.append([time.time(),abs(float(obj["fee"]))])
                 del _ev[:-200]
-            # M3费用闸:近1h真实费单独记(推算不计);booked行只记
-            # fee_added_to_cum差额,防与open/close真实费双记。
-            _real_amt = 0.0
-            if obj.get("action") in ("pending_realized_booked",
-                                     "missing_position_history_booked"):
-                _real_amt = float(obj.get("fee_added_to_cum") or 0)
-            elif (obj.get("fee") and obj.get("fee_source") == "real"
-                    and not obj.get("fee_counted_elsewhere")):
-                _real_amt = abs(float(obj["fee"]))
-            if _real_amt > 0 and obj.get("plan"):
-                _rev = self.st.setdefault("fee_events_real", {}).setdefault(
-                    obj["plan"], [])
-                _rev.append([time.time(), round(_real_amt, 6)])
-                del _rev[:-200]
             if (_booked or obj.get("pocket_booked_now")) and obj.get("plan") \
                     and float(obj.get("realized_pnl") or 0)>0:
                 _gv=self.st.setdefault("gross_events",{}).setdefault(obj["plan"],[])
@@ -2011,8 +1778,6 @@ class Engine:
         return self.market.tickers()
     def _is_blacklisted(self, inst):
         coin = inst.split("-")[0]
-        if coin in M3_BANNED_COINS:
-            return True  # M3:ASTS全路径禁(候选/开仓/加仓/轮动)
         if coin in (self.st.get("untradable_coins") or []):
             return True
         return time.time() < max(float(
@@ -2276,7 +2041,7 @@ class Engine:
             _pend = next((q for q in self.st.get("pending_realized") or []
                           if q.get("inst") == inst and not q.get("partial")), None)
             _quarantine = bool(_pend) or self._is_blacklisted(inst)
-            plan = M3_PLAN  # M3单计划:孤儿恒归南仓槽位,北禁用零仓
+            plan = (_pend or {}).get("plan") or ("nantianmen" if coin in NAN_COINS else "beitianmen")
             side = "long" if float(p.get("pos") or 0) > 0 else "short"
             if p.get("posSide") in ("long", "short"):
                 side = p["posSide"]
@@ -2292,11 +2057,6 @@ class Engine:
                 "tp": 0, "sl": 0,
                 # M2-2.17保原opened_at:重置会绕过pending互斥/冷却身份
                 "opened_at": (_pend or {}).get("opened_at") or now_iso(),
-                "m3_kind": m3_kind_for_coin(coin),
-                "m3_sl_pct": 0.0035,
-                "planned_risk": m3_position_risk(
-                    {"notional": float(p.get("notionalUsd") or 0),
-                     "m3_sl_pct": 0.0035}),
                 "adopted": True, "quarantine": _quarantine,
                 "quarantine_close_retry_ts": 0,
                 "pos_id": p.get("posId")}
@@ -2781,37 +2541,8 @@ class Engine:
 
     def open_position(self, plan_name, sig, margin, leverage):
         inst, side = sig["inst"], sig["side"]
-        if self._stop_active():  # 停机/一键/M3终局终闸,任何路径不得开仓
+        if self._stop_active():  # M2-2.29/2.30停机终闸,任何路径不得开仓
             self.log({"action": "open_skip_stopped", "plan": plan_name, "inst": inst})
-            return False
-        if plan_name != M3_PLAN:  # M3北仓禁用零仓终闸
-            self.log({"action": "open_skip_plan_disabled_m3",
-                      "plan": plan_name, "inst": inst})
-            return False
-        _cfg = getattr(self, "cfg", None)
-        if _cfg is not None and not getattr(_cfg, "keys_ok", True):
-            self.log({"action": "open_skip_no_keys_m3",
-                      "plan": plan_name, "inst": inst})
-            return False
-        if self._m3_reset_pending_block():
-            self.log({"action": "open_skip_m3_reset_pending",
-                      "plan": plan_name, "inst": inst})
-            return False
-        if m3_deadline_passed():
-            self.log({"action": "open_skip_m3_deadline",
-                      "plan": plan_name, "inst": inst,
-                      "deadline": M3_DEADLINE_ISO})
-            return False
-        if not m3_fee_gate_ok(self.st):
-            self.log({"action": "open_skip_m3_fee_gate",
-                      "plan": plan_name, "inst": inst,
-                      "fee_1h_real": m3_fee_1h_real(self.st),
-                      "fee_cap": M3_FEE_1H_REAL_CAP})
-            return False
-        _trend_ok, _trend_why = m3_trend_ok(sig)
-        if not _trend_ok:
-            self.log({"action": "open_skip_m3_trend", "plan": plan_name,
-                      "inst": inst, "why": _trend_why})
             return False
         if self._is_blacklisted(inst):  # M2-2.6下单入口终闸,任何路径不得绕过拉黑
             self.log({"action": "open_skip_blacklisted", "plan": plan_name, "inst": inst})
@@ -2845,36 +2576,14 @@ class Engine:
             self.log({"action": "open_skip_instrument_params_invalid", "inst": inst,
                       "ctVal": spec.get("ctVal"), "state": _state}); return False
         max_lev = int(float(spec.get("lever") or leverage))
-        # M3终闸sizing:ATR反推名义/杠杆,单笔+总风险+槽位全路径
-        _eq_m3 = sig.get("m3_equity_live")
-        if _eq_m3 is None:
-            try: _eq_m3 = self.equity(plan_name, {})[1]
-            except Exception: _eq_m3 = M3_INITIAL
-        _m3 = m3_sizing(inst.split("-")[0], sig,
-                        self.st.get("positions") or {}, _eq_m3)
-        _slot_ok, _slot_why, _slot_counts = m3_slot_terms(
-            self.st.get("positions") or {}, _m3["kind"])
-        if not _m3["ok"] or not _slot_ok:
-            self.log({"action": "open_skip_m3_risk_or_slot",
-                      "plan": plan_name, "inst": inst,
-                      "why": _m3.get("reason") or _slot_why,
-                      "m3_kind": _m3["kind"], "slot_counts": _slot_counts,
-                      "existing_risk": _m3["existing_risk"],
-                      "risk_budget": _m3["risk_budget"]})
-            return False
-        leverage = self.set_leverage_ladder(
-            inst, min(leverage, max_lev, _m3["leverage_cap"]), side)
+        leverage = self.set_leverage_ladder(inst, min(leverage, max_lev), side)
         ct = float(spec["ctVal"]) * float(spec.get("ctMult") or 1)
         lot, min_sz, tick = float(spec["lotSz"]), float(spec["minSz"]), float(spec["tickSz"])
         price = self.mark_px(inst) or sig["price"]
-        # 名义帽与M3风险帽取小:张数恒截断,不靠sizing自觉
-        _cap_pre = min(notional_cap_for(plan_name, inst.split("-")[0]),
-                       _m3["max_notional"])
-        margin = min(float(margin), _cap_pre / leverage)
+        # M2-2.16下单前名义帽硬闸:张数恒截断至名义<=帽,不靠sizing
+        _cap_pre = notional_cap_for(plan_name, inst.split("-")[0])
         sz, _capped_pre = open_sz_capped(margin, leverage, price, ct,
                                          spec["lotSz"], _cap_pre)
-        if sz > 0:
-            margin = sz * price * ct / leverage  # 截断后保证金口径同步
         if _capped_pre:
             self.log({"action": "open_notional_capped_pre_trade",
                       "plan": plan_name, "inst": inst, "sz": sz,
@@ -2885,7 +2594,7 @@ class Engine:
         if sz < min_sz:
             return False
         plan = PLANS[plan_name]
-        sl_pct = _m3["sl_pct"]  # M3 ATR止损距离(杠杆已反推封顶)
+        sl_pct = min(max(sig["atr_pct"] * 1.0, 0.0035), 0.25 / leverage)  # M2-2.2 SL损失上限25%保证金(旧0.7/25倍=70%,NEAR-84.75)
         tp_pct = max(sl_pct * 1.8, 0.006, sig["atr_pct"] * plan["tp_atr_mult"])
         tp, sl = rebuild_tp_sl(side, price, tp_pct, sl_pct, tick)
         attach = {"attachAlgoClOrdId": cl_ord_id(plan_name, inst, side + "_tpsl"),
@@ -2899,19 +2608,10 @@ class Engine:
                 "tp": tp, "sl": sl, "opened_at": now_iso(), "score": round(sig["score"], 5), "leverage_tier_why": sig.get("leverage_tier_why"),
                 "ct_val": ct, "lot_sz": lot, "min_sz": min_sz,
                 "intended_sz": round(sz, 8),
-                "m3_kind": _m3["kind"], "m3_sl_pct": sl_pct,
-                "atr_pct": float(sig.get("atr_pct") or 0),
-                "risk_budget": _m3["risk_budget"],
-                "planned_risk": round(sz * price * ct
-                                      * (sl_pct + 2 * TAKER_FEE_RATE), 4),
-                "intended_notional": round(sz * price * ct, 2)}
+                "intended_notional": round(sz * price * ct, 2)}  # M2-2.15审计/M2-2.16意图上限
         # 名义价值校验:实际名义须≈保证金x杠杆,偏离>25%或超单仓上限1.05倍拒单
-        _cap = min(notional_cap_for(plan_name, inst.split("-")[0]),
-                   _m3["max_notional"])
-        if (meta["planned_risk"] > _m3["risk_budget"] + 1e-6
-                or m3_total_risk(self.st.get("positions") or {})
-                + meta["planned_risk"] > M3_TOTAL_RISK + 1e-6
-                or abs(meta["notional"]-margin*leverage) > margin*leverage*0.25
+        _cap = notional_cap_for(plan_name, inst.split("-")[0])
+        if (abs(meta["notional"]-margin*leverage) > margin*leverage*0.25
                 or meta["margin_est"] > plan["max_margin"]*1.05
                 or meta["notional"] > _cap * 1.02):  # M2-2.14开仓入口名义帽硬闸
             self.log({"action": "open_skip_notional_mismatch", "plan": plan_name,
@@ -2942,8 +2642,6 @@ class Engine:
                 meta["notional"] = round(sz * price * ct, 2)
                 meta["intended_notional"] = meta["notional"]
                 meta["margin_est"] = round(meta["notional"] / leverage, 2)
-                meta["planned_risk"] = round(
-                    meta["notional"] * (sl_pct + 2 * TAKER_FEE_RATE), 4)
                 # 51004缩量后必须复查保证金下限：INJ上限仅约4张、缩完只剩0.06粉尘仓，
                 # 此前未复查导致粉尘仓反复开/清、污染开仓计数。低于下限直接放弃并冷却30分钟。
                 if meta["margin_est"] < min_margin:
@@ -3232,8 +2930,7 @@ class Engine:
         if _rej:
             _row["fee_magnitude_rejected"] = True
         self.log(_row)
-        if _remain == 0 and reason not in ("m2_reset_close_all",
-                                           "m3_reset_close_all"):
+        if _remain == 0 and reason != "m2_reset_close_all":
             # M2-2.27终局中央闸:live归零的真实全平恒排pending入账,
             # 不靠调用方自觉(NEAR abort只drop_tracking漏账)。held
             # pending已在队时queue幂等False复用;partial余仓不排;
@@ -3418,21 +3115,16 @@ class Engine:
                 live_by.pop(inst, None)
                 continue
             line = min(plan["hard_cut_usdt"], margin * plan["hard_cut_pct"]) if margin else plan["hard_cut_usdt"]
+            # 硬砍不变量：线必须在正常噪声之外。南1.8U/33保证金=价格0.16%就砍，
+            # DOT两次开仓28/41秒被噪声硬砍纯送手续费。线抬到保证金12%，
+            # 且开仓120秒内除非浮亏>20%保证金（灾难）不硬砍，给信号验证时间。
             line = max(line, margin * 0.15) if margin else line
             try:
                 age_s = time.time() - datetime.datetime.fromisoformat(
                     meta.get("opened_at") or "").timestamp()
             except Exception:
                 age_s = 9999
-            if meta["plan"] == M3_PLAN:
-                # M3硬砍仅灾难线(预定风险2倍);正常退出ATR止损/
-                # 趋势失效。新仓60s尖峰未达灾难线不砍。
-                _cut, line = m3_hard_cut_terms(upl, meta, age_s)
-                _hard_cut_now = _cut
-            else:
-                _hard_cut_now = upl <= -line and (
-                    age_s >= 60 or upl <= -margin * 0.20)
-            if _hard_cut_now:
+            if upl <= -line and (age_s >= 60 or upl <= -margin * 0.20):
                 try:
                     self.close_position(inst, meta, "hard_cut", abs(float(p["pos"])))
                 except OkxError as e:
@@ -3463,11 +3155,6 @@ class Engine:
                 if not rows:
                     continue
                 victims, _diag = crash_de_risk_candidates(rows)
-                if plan_name == M3_PLAN:
-                    # M3 crash同硬砍口径:仅灾难线受害仓可砍
-                    victims = [v for v in victims if m3_hard_cut_terms(
-                        float(live_by[v].get("upl") or 0),
-                        self.st["positions"][v])[0]]
                 if _diag["total_upl"] <= -_diag["line"]:
                     self.log({"action": "crash_de_risk_diag", "plan": plan_name,
                               "side": side, "victims": victims, **_diag})
@@ -3487,35 +3174,6 @@ class Engine:
         # 重试防刷单;南63.05五仓保证金53.22(84%)SL同触破线即此。
         # 不全平(触线全平归_enforce_fail_lines),隔离仓跳过(强平
         # 路径收口),trim走partial_close对账全路径。
-        # M3权益<=185降仓:持仓>2恒平最差1仓/轮(探针优先被降),
-        # <=180停开由guard执行,<=175终局全平由cycle执行。
-        _eq_m3 = self.equity(M3_PLAN, live_by)[1]
-        if _eq_m3 <= M3_DERISK_EQ:
-            _held_m3 = [(float(live_by[i].get("upl") or 0), i)
-                        for i, m in self.st["positions"].items()
-                        if m["plan"] == M3_PLAN and i in live_by
-                        and not m.get("quarantine")]
-            if len(_held_m3) > 2:
-                _held_m3.sort(key=lambda r: (
-                    0 if self.st["positions"][r[1]].get("m3_kind") == "probe"
-                    else 1, r[0]))
-                _worst = _held_m3[0][1]
-                try:
-                    self.close_position(
-                        _worst, self.st["positions"][_worst],
-                        "m3_derisk_185",
-                        abs(float(live_by[_worst]["pos"])))
-                    self.ledger.queue(
-                        _worst, self.st["positions"][_worst],
-                        est_pnl=float(live_by[_worst].get("upl") or 0),
-                        reason="m3_derisk_185")
-                    self.log({"action": "m3_derisk_185_close",
-                              "plan": M3_PLAN, "inst": _worst,
-                              "equity_live": round(_eq_m3, 2)})
-                    self.drop_tracking(_worst); live_by.pop(_worst, None)
-                except Exception as e:
-                    self.errors.append({"inst": _worst,
-                                        "error": str(e)[:120]})
         for _gp in ("nantianmen", "beitianmen"):
             _geq = self.equity(_gp, live_by)[1]
             _gmode, _gmf, _gmax, _gsm, _gcap = fail_line_guard_terms(_geq, _gp)
@@ -3565,42 +3223,11 @@ class Engine:
             sz = abs(float(p.get("pos") or meta.get("sz") or 0))
             peak = max(float(self.st["peak_upl"].get(inst) or 0), upl)
             self.st["peak_upl"][inst] = peak
-            sig = None
             try:
                 sig = self.signal(inst)
                 mom = sig["mtf"]["1m_mom"] * (1 if meta["side"] == "long" else -1)
             except Exception:
                 mom = 0.0
-            _eq_now = self.equity(meta["plan"], live_by)[1] \
-                if meta["plan"] == M3_PLAN else 0.0
-            _band_now = m3_equity_band(_eq_now)
-            # M3趋势失效正常退出:逆1H确认且浮亏,持有>=3分钟平仓,
-            # 不等灾难硬砍。盈利仓靠落袋/保本,不因趋势噪声砍赢家。
-            if (meta["plan"] == M3_PLAN and sig and upl < 0
-                    and not meta.get("quarantine")):
-                try:
-                    _age_tr = time.time() - datetime.datetime.fromisoformat(
-                        meta.get("opened_at") or "").timestamp()
-                except Exception:
-                    _age_tr = 0
-                _sign_tr = 1 if meta["side"] == "long" else -1
-                if (_age_tr >= 180 and _sign_tr * float(
-                        sig.get("trend_1h") or 0) < -0.002):
-                    try:
-                        self.close_position(inst, meta,
-                                            "m3_trend_invalid", sz)
-                        self.register_hard_cut(inst, meta)
-                        self.ledger.queue(inst, meta, est_pnl=upl,
-                                          reason="m3_trend_invalid")
-                        self.log({"action": "m3_trend_invalid_close",
-                                  "plan": M3_PLAN, "inst": inst,
-                                  "upl": upl,
-                                  "trend_1h": sig.get("trend_1h")})
-                        self.drop_tracking(inst); live_by.pop(inst, None)
-                        continue
-                    except Exception as e:
-                        self.errors.append({"inst": inst,
-                                            "error": str(e)[:120]})
             mode = "strong" if mom >= 0.0015 else "weak" if mom <= 0.0003 else "normal"
             # 强势加仓：浮盈>10%保证金+强趋势，加 50% 一次，不加亏损仓
             _add_margin, _add_capped = strong_add_terms(
@@ -3609,24 +3236,7 @@ class Engine:
                 or meta.get("notional"))
             _guard_mode = fail_line_guard_terms(
                 self.equity(meta["plan"], live_by)[1], meta["plan"])[0]
-            # M3加仓闸:仅正常带(185<eq<220)且费用闸/截止未触发,
-            # 加后整仓风险<=单笔帽且总风险<=6U。220守利润不放大。
-            _m3_add_ok, _m3_add_max_notional, _m3_whole_risk = (True, 0.0, 0.0)
-            if meta["plan"] == M3_PLAN:
-                _cur_notional0 = max(
-                    float(p.get("notionalUsd") or 0),
-                    float(meta.get("notional") or 0))
-                _meta_inst = dict(meta); _meta_inst["_inst"] = inst
-                _m3_add_ok, _m3_add_max_notional, _m3_whole_risk = \
-                    m3_add_terms(_meta_inst, _cur_notional0,
-                                 _add_margin * float(meta.get("leverage") or 0),
-                                 self.st.get("positions") or {}, _eq_now)
-                _m3_add_ok = bool(_m3_add_ok and _band_now == "normal"
-                                  and m3_fee_gate_ok(self.st)
-                                  and not m3_deadline_passed()
-                                  and not self._stop_active())
-            if (_m3_add_ok
-                    and _guard_mode in ("normal", "caution")  # 近失败线禁加仓
+            if (_guard_mode in ("normal", "caution")  # M2-2.22近失败线禁加仓放大敞口
                     and not self._is_blacklisted(inst) and self._spec_ok(inst, meta["plan"])  # M2-2.13加仓同过规格闸
                     and margin >= 5 and upl > margin * 0.10 and mode == "strong"
                     and not self.st["add_done"].get(inst)
@@ -3641,11 +3251,6 @@ class Engine:
                 add_sz = strong_add_sz(add_margin, meta["leverage"], price, ct,
                     spec["lotSz"], _cur_notional,
                     notional_cap_for(meta["plan"], inst.split("-")[0]))
-                if meta["plan"] == M3_PLAN:
-                    # M3加仓张数终闸:增量名义<=整仓风险房间
-                    add_sz = min(add_sz, quantize_sz(
-                        _m3_add_max_notional / (price * ct)
-                        if price and ct else 0, spec["lotSz"]))
                 if add_sz >= float(spec.get("minSz") or 0) and add_sz > 0:
                     try:
                         _add_ts = int(time.time() * 1000)
@@ -3660,11 +3265,6 @@ class Engine:
                         meta["intended_notional"] = round(max(
                             float(meta.get("intended_notional") or 0),
                             _cur_notional) + add_sz * price * ct, 2)
-                        if meta["plan"] == M3_PLAN:
-                            meta["planned_risk"] = round(
-                                meta["notional"] * (
-                                    float(meta.get("m3_sl_pct") or 0.0035)
-                                    + 2 * TAKER_FEE_RATE), 4)
                         self.st["add_done"][inst] = True
                         # XRP strong_add fee/plan null:加仓费按增量名义
                         # 数量级校验,归属随仓位plan冻结
@@ -3706,8 +3306,7 @@ class Engine:
             _quarantined = bool(meta.get("quarantine") or self._is_blacklisted(inst)
                 or any(not q.get("partial") and q.get("inst") == inst
                        for q in self.st.get("pending_realized") or []))
-            _pocket_pct = 0.06 if _band_now == "protect" else plan["pocket_quarter_pct"]
-            if (not _quarantined and _pocket_net_ok and margin and upl >= margin * _pocket_pct
+            if (not _quarantined and _pocket_net_ok and margin and upl >= margin * plan["pocket_quarter_pct"]
                     and not self.st["pocket_done"].get(inst)
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 # 只在落袋成功后置位:51169整仓已消失时confirm_closed
@@ -3729,8 +3328,7 @@ class Engine:
                 if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
                     self.st["take_stage"][inst] = stage + 1
                 continue
-            if ((peak >= peak_min or _band_now == "protect")
-                    and _pocket_net_ok
+            if (peak >= peak_min and _pocket_net_ok
                     and not self.st["breakeven_done"].get(inst)):
                 self.try_breakeven(inst, meta, upl=upl,
                                    notional=_notional_now)
@@ -3770,13 +3368,7 @@ class Engine:
                         if cand in held or self._rotate_candidate_blocked(cand):
                             continue  # M2-2.13轮动候选全闸(规格/冷却/pending)
                         try:
-                            _cand_sig = self.signal(cand)
-                            if (abs(_cand_sig["score"]) >= plan["strong_score"]
-                                    and m3_trend_ok(_cand_sig)[0]
-                                    and m3_rotate_terms(
-                                        _cand_sig,
-                                        float(p.get("notionalUsd")
-                                              or meta.get("notional") or 0))[0]):
+                            if abs(self.signal(cand)["score"]) >= plan["strong_score"]:
                                 stronger = True; break
                         except Exception:
                             continue
@@ -3902,9 +3494,6 @@ class Engine:
         _pfee, _psrc, _prej, _order_ts = _parts[:4]
         meta["sz"] = round(sz - close_sz, 8)
         _ratio = meta["sz"] / sz if sz else 1
-        if meta.get("planned_risk") is not None:
-            meta["planned_risk"] = round(
-                float(meta["planned_risk"]) * _ratio, 4)
         meta["notional"] = round(float(meta.get("notional") or 0) * _ratio, 2)
         meta["margin_est"] = round(float(meta.get("margin_est") or 0) * _ratio, 2)
         meta["last_pocket_ts"] = time.time()
@@ -4013,8 +3602,6 @@ class Engine:
 
     # ---- 开仓决策 ----
     def equity(self, plan_name, live_by):
-        if plan_name == M3_DISABLED_PLAN:
-            return 0.0, 0.0, 0.0  # M3北仓禁用零仓口径
         plan = PLANS[plan_name]
         realized_eq = plan["initial"] + (self.st.get("realized") or {}).get(plan_name, 0)  # M2-2.22守卫每轮调equity,防御缺键
         live_upl = 0.0
@@ -4028,15 +3615,24 @@ class Engine:
         return realized_eq, eq_live, eq_live
 
     def _south_opportunity_rotate(self, live_by, opp_coins):
-        """M3满仓轮动:机会币仅探针,预期覆盖2倍往返费才换。
-        费用闸/截止/停机/探针槽已满(且弱仓非探针)恒不轮动。"""
-        if (self._stop_active() or m3_deadline_passed()
-                or not m3_fee_gate_ok(self.st)
-                or self._m3_reset_pending_block()):
+        """南满仓+扫盘强趋势币：最弱仓浮亏且持有>20m、机会信号强则轮动腾位。"""
+        best = None
+        for coin in opp_coins:
+            inst = coin + "-USDT-SWAP"
+            if inst in self.st["positions"] or self._rotate_candidate_blocked(inst):
+                continue  # M2-2.13南轮动候选全闸,防腾位后补不开
+            try:
+                sig = self.signal(inst)
+            except Exception:
+                continue
+            if abs(sig["score"]) >= 0.01 and (best is None
+                    or abs(sig["score"]) > abs(best["score"])):
+                best = sig
+        if not best:
             return
         weak = None
         for inst, meta in self.st["positions"].items():
-            if meta["plan"] != M3_PLAN or inst not in live_by:
+            if meta["plan"] != "nantianmen" or inst not in live_by:
                 continue
             upl = float(live_by[inst].get("upl") or 0)
             try:
@@ -4046,58 +3642,25 @@ class Engine:
                 age = 0
             if upl < 0 and age > 1200 and (weak is None or upl < weak[1]):
                 weak = (inst, upl)
-        if not weak:
-            return
-        weak_inst, weak_upl = weak
-        weak_meta = self.st["positions"][weak_inst]
-        # 探针槽:弱仓本身是探针则腾位后可补探针;否则探针已满不换
-        _counts = m3_slot_terms(self.st["positions"], "probe")[2]
-        if (_counts["probe"] >= M3_MAX_PROBE
-                and weak_meta.get("m3_kind") != "probe"):
-            return
-        best = None; best_terms = None
-        for coin in opp_coins:
-            if coin in M3_CORE_COINS or coin in M3_BANNED_COINS:
-                continue  # 机会轮动仅探针币,核心走正常槽
-            inst = coin + "-USDT-SWAP"
-            if inst in self.st["positions"] or self._rotate_candidate_blocked(inst):
-                continue
+        if weak:
+            inst = weak[0]
+            self.log({"action": "south_opportunity_rotate", "close": inst,
+                      "for_coin": best["inst"], "score": round(best["score"], 5)})
             try:
-                sig = self.signal(inst)
-            except Exception:
-                continue
-            if abs(sig["score"]) < 0.01 or not m3_trend_ok(sig)[0]:
-                continue
-            _ok, _exp, _cost2 = m3_rotate_terms(
-                sig, float(live_by[weak_inst].get("notionalUsd")
-                           or weak_meta.get("notional") or 0))
-            if not _ok:
-                self.log({"action": "m3_rotate_skip_fee_coverage",
-                          "plan": M3_PLAN, "inst": inst,
-                          "expected": _exp, "cost_2x_roundtrip": _cost2})
-                continue
-            if best is None or abs(sig["score"]) > abs(best["score"]):
-                best = sig; best_terms = (_exp, _cost2)
-        if not best:
-            return
-        inst = weak_inst
-        self.log({"action": "south_opportunity_rotate", "close": inst,
-                  "for_coin": best["inst"], "score": round(best["score"], 5),
-                  "m3_kind": "probe",
-                  "expected": best_terms[0],
-                  "cost_2x_roundtrip": best_terms[1]})
-        try:
-            _meta = self.st["positions"][inst]
-            self.close_position(inst, _meta, "south_opportunity_rotate")
-            self.confirm_closed(inst, _meta, "south_opportunity_rotate")
-            self.register_rotate_cooldown(
-                inst, _meta, "south_opportunity_rotate",
-                pnl=est_close_net_pnl(
-                    weak_upl, _meta.get("notional"),
-                    _pocket_booked_amount(self.st, inst,
-                                          _meta.get("opened_at"))))
-        except Exception as e:
-            self.errors.append({"inst": inst, "error": str(e)[:120]})
+                _meta = self.st["positions"][inst]
+                self.close_position(inst, _meta,
+                                    "south_opportunity_rotate")
+                self.confirm_closed(inst, _meta,
+                                    "south_opportunity_rotate")
+                # M2-2.3:南轮动同理登记600s冷却,防腾位币立即被重选
+                self.register_rotate_cooldown(inst, _meta,
+                                              "south_opportunity_rotate",
+                                              pnl=est_close_net_pnl(
+                                                  weak[1], _meta.get("notional"),
+                                                  _pocket_booked_amount(
+                                                      self.st, inst, _meta.get("opened_at"))))
+            except Exception as e:
+                self.errors.append({"inst": inst, "error": str(e)[:120]})
 
     def _open_idle_diag(self, plan_name, reason, slots=None, held=None,
                         reject_reasons=None, action="open_idle_diag", **extra):
@@ -4122,14 +3685,12 @@ class Engine:
             for _pn in ("nantianmen", "beitianmen"):
                 self._open_idle_diag(_pn, "stopped_user_order")
             return
-        # M3单计划:只跑南仓槽位,北仓恒禁用零仓diag
-        self._open_idle_diag(M3_DISABLED_PLAN, "disabled_m3",
-                             slots=0, held=0)
+        # 南北两条线并行跑，互不抢周期预算
         deadline_ts = max(deadline_ts, time.time() + 60)
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=1) as ex:
+        with ThreadPoolExecutor(max_workers=2) as ex:
             futs = {n: ex.submit(self._open_plan, n, live_by, deadline_ts)
-                    for n in (M3_PLAN,)}
+                    for n in ("nantianmen", "beitianmen")}
             for _pn, f in futs.items():
                 try:
                     f.result(timeout=120)  # M2-2.26评估45+执行宽限45+下单余量
@@ -4144,25 +3705,6 @@ class Engine:
     def _open_plan(self, plan_name, live_by, deadline_ts):
         hour = datetime.datetime.now().hour
         plan = PLANS[plan_name]
-        if plan_name != M3_PLAN:
-            self._open_idle_diag(plan_name, "disabled_m3", slots=0, held=0,
-                                 budget=open_budget_audit(
-                                     deadline_ts, time.time())); return
-        if self._m3_reset_pending_block():
-            self._open_idle_diag(plan_name, "m3_reset_pending",
-                                 budget=open_budget_audit(
-                                     deadline_ts, time.time())); return
-        if m3_deadline_passed():
-            self._open_idle_diag(plan_name, "deadline_stop_opening",
-                                 deadline=M3_DEADLINE_ISO,
-                                 budget=open_budget_audit(
-                                     deadline_ts, time.time())); return
-        if not m3_fee_gate_ok(self.st):
-            self._open_idle_diag(plan_name, "m3_fee_gate_stop_open",
-                                 fee_1h_real=m3_fee_1h_real(self.st),
-                                 fee_cap=M3_FEE_1H_REAL_CAP,
-                                 budget=open_budget_audit(
-                                     deadline_ts, time.time())); return
         if time.time() > deadline_ts:
             self.log({"action": "cycle_budget_skip_open", "plan": plan_name})
             self._open_idle_diag(plan_name, "cycle_budget_skip_open",
@@ -4398,17 +3940,12 @@ class Engine:
             if not _mom_ok:
                 _rej[coin]=f"adverse_1m_momentum:{_adverse:.5f}"; continue
             sig["size_factor"] *= _mom_f
-            _trend_ok, _trend_why = m3_trend_ok(sig)
-            if not _trend_ok:
-                _rej[coin] = _trend_why; continue
-            sig["m3_kind"] = m3_kind_for_coin(coin, sig)
             # M2-2.28输家冷却后首次重开探针(豁免小仓已x0.25不叠乘)
             if not (_cd_exempt or _cap_exempt):
                 _probe, _probe_f = loser_probe_terms(self.st, inst)
                 if _probe:
                     sig["loser_probe"] = True
                     sig["size_factor"] *= _probe_f
-                    sig["m3_kind"] = "probe"
             cands.append(sig)
         cands.sort(key=lambda s: -abs(s["score"]))
         # 北震荡市无强信号抬门槛
@@ -4434,23 +3971,9 @@ class Engine:
                    if _held_side.get(c["side"],0) < budget_total*plan["same_dir_cap"]]
         # M2-2.8:BTC/ETH同轮可各开,不再同轮只取一;同向封顶在下方
         # same_dir_scales分配时执行,单仓帽见major_south_caps。
-        # M3槽位选择:总<=3/核心<=2/探针<=1,含存量计数
-        chosen = []
-        _sim_positions = dict(self.st["positions"])
-        for c in cands:
-            _kind = c.get("m3_kind") or m3_kind_for_coin(
-                c["inst"].split("-")[0], c)
-            c["m3_kind"] = _kind
-            if len(chosen) >= slots:
-                _rej[c["inst"].split("-")[0]] = "slots_rank_cutoff"
-                continue
-            _ok_slot, _why_slot, _counts = m3_slot_terms(
-                _sim_positions, _kind)
-            if not _ok_slot:
-                _rej[c["inst"].split("-")[0]] = _why_slot
-                continue
-            chosen.append(c)
-            _sim_positions[c["inst"]] = {"m3_kind": _kind}
+        chosen = cands[:slots]
+        for c in cands[slots:]:  # M2-2.25排名截断恒补因
+            _rej[c["inst"].split("-")[0]] = "slots_rank_cutoff"
         if not chosen:
             # M2-2.24闲置可审计:每轮恒产diag(旧slots>=2+300s限频致21m无diag)
             self._open_idle_diag(
@@ -4568,7 +4091,7 @@ class Engine:
                     margin = min(margin, _major_caps[1])  # 大币保证金<=25
                 # M2-2.3风险预算恒定:名义帽=max_margin*基准杠杆(南1400/北3000),
                 # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大
-                _notional_cap = notional_cap_for(plan_name, sig["inst"].split("-")[0])  # sizing与下单同帽,M3再取风险帽小者见下
+                _notional_cap = notional_cap_for(plan_name, sig["inst"].split("-")[0])  # M2-2.16 sizing与下单同帽
                 margin = min(margin, _notional_cap / lev)
                 # M2-2.28探针帽恒在定额后执行:size_factor可被预算/
                 # 下限顶回,保证金<=单仓帽x0.35才是可核不变量
@@ -4576,19 +4099,6 @@ class Engine:
                     if sig.get("loser_probe") else None
                 if _probe_cap:
                     margin = min(margin, _probe_cap)
-                # M3 sizing:ATR反推名义/杠杆+单笔/总风险/槽位
-                sig = dict(sig); sig["m3_equity_live"] = eq_est
-                _m3 = m3_sizing(sig["inst"].split("-")[0], sig,
-                                self.st.get("positions") or {}, eq_est)
-                _slot_ok, _slot_why, _slot_counts = m3_slot_terms(
-                    self.st.get("positions") or {}, _m3["kind"])
-                if not _m3["ok"] or not _slot_ok:
-                    _blocked[sig["inst"].split("-")[0]] = (
-                        _m3.get("reason") or _slot_why)
-                    continue
-                lev = min(lev, _m3["leverage_cap"])
-                sig["m3_kind"] = _m3["kind"]
-                margin = min(margin, _m3["max_notional"] / lev)
                 # M2-2.28开仓crash线预演:存量同向+新仓压力浮亏
                 _same_rows = [
                     (float(live_by[_i].get("upl") or 0) if _i in live_by else 0.0,
@@ -4616,9 +4126,7 @@ class Engine:
                               "margin": round(margin, 2), "leverage": lev,
                               **_pre_diag})
                 min_margin = 20 if plan_name == "beitianmen" else 5
-                _notional_cap = min(_notional_cap, _m3["max_notional"])
                 _floor_cap = _major_caps[1] if _major_caps else plan["max_margin"]
-                _floor_cap = min(_floor_cap, _m3["max_notional"] / lev)
                 if _probe_cap:
                     _floor_cap = min(_floor_cap, _probe_cap)
                 _mf_act, margin = margin_floor_terms(
@@ -4750,9 +4258,6 @@ class Engine:
                                  "tp": meta.get("tp"), "sl": meta.get("sl"),
                                  "leverage": meta.get("leverage"),
                                  "leverage_tier_why": meta.get("leverage_tier_why"),
-                                 "m3_kind": meta.get("m3_kind"),
-                                 "planned_risk": meta.get("planned_risk"),
-                                 "risk_budget": meta.get("risk_budget"),
                                  "opened_at": meta.get("opened_at")})
                 else:
                     rows.append({"inst": inst, "side": meta["side"], "source": "unverified",
@@ -4762,67 +4267,30 @@ class Engine:
                                  "tp": meta.get("tp"), "sl": meta.get("sl"),
                                  "leverage": meta.get("leverage"),
                                  "leverage_tier_why": meta.get("leverage_tier_why"),
-                                 "m3_kind": meta.get("m3_kind"),
-                                 "planned_risk": meta.get("planned_risk"),
-                                 "risk_budget": meta.get("risk_budget"),
                                  "opened_at": meta.get("opened_at")})
-            _disabled = plan_name == M3_DISABLED_PLAN
-            _counts = m3_slot_terms(self.st["positions"], "core")[2] \
-                if plan_name == M3_PLAN else {"core": 0, "probe": 0}
             plans[plan_name] = {
-                "round": M3_ROUND, "disabled": _disabled,
-                "plan_role": "disabled" if _disabled else "m3_core_probe",
-                "core_count": _counts["core"],
-                "probe_count": _counts["probe"],
-                "max_positions": 0 if _disabled else M3_MAX_POSITIONS,
-                "max_core": 0 if _disabled else M3_MAX_CORE,
-                "max_probe": 0 if _disabled else M3_MAX_PROBE,
-                "total_planned_risk": 0.0 if _disabled else
-                    m3_total_risk(self.st["positions"]),
-                "total_risk_cap": M3_TOTAL_RISK,
-                "fee_1h_real": 0.0 if _disabled else m3_fee_1h_real(self.st),
-                "fee_1h_real_cap": M3_FEE_1H_REAL_CAP,
-                "fee_gate_stop_open": bool(
-                    not _disabled and not m3_fee_gate_ok(self.st)),
-                "equity_band": "disabled" if _disabled else
-                    m3_equity_band(eq_live),
-                "initial": 0 if _disabled else M3_INITIAL,
-                "fail_line": 0 if _disabled else M3_FAIL_LINE,
-                "target": 0 if _disabled else M3_TARGET,
-                "deadline": M3_DEADLINE_ISO,
-                "equity_realized": 0.0 if _disabled else round(eq_real, 4),
-                "equity_live": 0.0 if _disabled else round(eq_live, 4),
+                "initial": plan["initial"], "fail_line": plan["fail_line"],
+                "target": plan["target"], "deadline": DEADLINE.isoformat() if DEADLINE else None,
+                "equity_realized": round(eq_real, 4),
+                "equity_live": round(eq_live, 4),
                 "equity_est": None,
-                "realized_cum": 0.0 if _disabled else
-                    self.st["realized"].get(plan_name, 0),
-                "fees_cum": 0.0 if _disabled else
-                    (self.st.get("fees") or {}).get(plan_name, 0),
-                "fees_real_cum": 0.0 if _disabled else
-                    (self.st.get("fees") or {}).get(plan_name, 0),
-                "fees_estimated_cum": 0.0 if _disabled else
-                    (self.st.get("fees_est") or {}).get(plan_name, 0),
+                "realized_cum": self.st["realized"].get(plan_name, 0),
+                "fees_cum": (self.st.get("fees") or {}).get(plan_name, 0),
+                "fees_real_cum": (self.st.get("fees") or {}).get(plan_name, 0),
+                "fees_estimated_cum": (self.st.get("fees_est") or {}).get(plan_name, 0),
                 "opens_last_hour": len([t for t in self.st.get("open_history",{}).get(plan_name,[]) if time.time()-t<3600]),
                 **{("fee_"+k if not k.startswith("fee_") else k):v for k,v in
                    self.fee_throttle(plan_name,eq_live)[2].items()},
                 "open_cap_effective": self.fee_throttle(plan_name,eq_live)[0],
                 "fee_throttle_tier": self.fee_throttle(plan_name,eq_live)[2]["tier"],
-                "funding_cum": 0.0 if _disabled else
-                    (self.st.get("funding") or {}).get(plan_name, 0),
+                "funding_cum": (self.st.get("funding") or {}).get(plan_name, 0),
                 "position_count": len(rows), "positions": rows,
                 "open_diag": (getattr(self, "_open_diag", {}) or
                               self.st.get("open_diag") or {}).get(plan_name)}
-        _m3_started = self.st.get("m3_started_at")
-        _recent_m3 = [r for r in self.recent[-80:]
-                      if _m3_started and str(r.get("ts") or "") >= _m3_started]
-        snap = {"round": M3_ROUND, "strategy": "M3-3.0", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
+        snap = {"round": "M2", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
                 "simulated": True, "dry_run": self.cfg.dry_run,
-                "deadline": M3_DEADLINE_ISO, "deadline_ts": M3_DEADLINE_TS,
-                "m3_started_at": _m3_started,
-                "m3_reset_done": bool(self.st.get("m3_reset_done")),
-                "m2_archive_dir": self.st.get("m2_archive_dir"),
-                "m3_terminal_stop": bool(self.st.get("m3_terminal_stop")),
                 "live_positions": len(live), "tracked_positions": len(self.st["positions"]),
-                "pending_realized": len(self.st["pending_realized"]), "fail_line_plans": self.st.get("fail_line_plans",[]),
+                "pending_realized": len(self.st["pending_realized"]), "m2_started_at": self.st.get("m2_started_at"), "m1_archive_dir": self.st.get("m1_archive_dir"), "fail_line_plans": self.st.get("fail_line_plans",[]),
                 "hist_diag": getattr(self, "_hist_diag", {}),
                 "pending_items": [{"inst": q.get("inst"), "plan": q.get("plan"),
                                    "reason": q.get("reason"),
@@ -4836,28 +4304,20 @@ class Engine:
                                    "attempts": q.get("attempts", 0),
                                    "held": bool(q.get("held_alerted"))}
                                   for q in self.st["pending_realized"][:30]],
-                "paused_open": bool(self._stop_active()
-                                    or self._m3_reset_pending_block()
-                                    or getattr(self, "paused_open", False)),
-                "close_only": bool(self._stop_active()
-                                   or self._m3_reset_pending_block()
-                                   or getattr(self, "close_only", False)),
+                "paused_open": bool(self._stop_active() or getattr(self, "paused_open", False)),
+                "close_only": bool(self._stop_active() or getattr(self, "close_only", False)),
                 "stopped": bool(self._stop_active()),
                 "control_stop": bool(getattr(self, "control_stop", False)),
                 "control_stop_source": self.st.get("control_stop_source"),
                 "stop_reason": STOP_REASON if STOP_ALL else (
-                    self.st.get("m3_terminal_reason")
-                    if self.st.get("m3_terminal_stop") else (
-                        "one_click_stop_all"
-                        if getattr(self, "control_stop", False) else None)),
+                    "one_click_stop_all" if getattr(self, "control_stop", False) else None),
                 "stopped_at": self.st.get("stopped_at"),
                 "running": self.running,
                 "plans": plans,
                 "open_diag": getattr(self, "_open_diag", None) or self.st.get("open_diag") or {},
                 "scan_top": self._scan_cache[1][:8],
                 "errors": self.errors[-10:],
-                "recent_actions": [self._ensure_trade_row(dict(r))
-                                   for r in _recent_m3]}
+                "recent_actions": [self._ensure_trade_row(dict(r)) for r in self.recent[-80:]]}
         atomic_write_json(self.snapshot_path, snap)
         return snap
 
@@ -4883,16 +4343,11 @@ class Engine:
                 live = self.client.positions()
             live_by = {p["instId"]: p for p in live}
             if not self.cfg.dry_run:
-                if not self._m3_reset_once(live):
-                    # 归档失败fail-closed不开仓;一键/终局停机仍全平旧仓
-                    if self._stop_active():
-                        self._stage("stop_all_close", self._stop_all_close,
-                                    live_by)
-                        live = list(live_by.values())
+                if not self._m2_reset_once(live):
                     self.last_snapshot=self.snapshot(live); self.store.save(self.st)
                     return time.monotonic()-started
-                if self.st.pop("m3_just_reset",None):
-                    live=self.client.positions(); live_by={p["instId"]:p for p in live}
+                if self.st.pop("m2_just_reset",None):
+                    live=self.client.positions()
                 self._stage("adopt_orphans", self.adopt_orphans, live)
                 # 落袋pending先用fills对账入账,再走全平历史扣减,
                 # 顺序保证pocket_booked在全平入账前登记齐全。
@@ -4958,7 +4413,7 @@ class Engine:
                     except Exception as e:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
                 self._stage("reconcile_missing", self.reconcile_missing, live_by)
-                self._check_m3_terminal(live_by)
+                # M2-2.1重启盲区:首轮优先风险扫描(收紧存量SL)再管理/开仓
                 if self._stop_active():
                     # M2-2.29/2.30停机:只撤保护全平+pending入账(上方history),
                     # 不收紧/管理/加仓/落袋/开仓。
@@ -4989,7 +4444,7 @@ class Engine:
         return self.updater.maybe_update()
     def apply_update(self, payload, code, target=None):
         version = str((payload or {}).get("version") or "")
-        if version.startswith(("M1-","M2-","M3-")):
+        if version.startswith(("M1-","M2-")):
             marker = f'ENGINE_VERSION = "{version}"'.encode()
             if marker not in (code or b""):
                 self.log({"action": "update_version_mismatch_rollback",
@@ -5000,7 +4455,6 @@ class Engine:
         """失败线触发立即平该计划全部仓+永久停开(旧版只log仍持仓)。"""
         done=set(self.st.setdefault("fail_line_plans",[]))
         for plan_name, plan in PLANS.items():
-            if plan_name == M3_DISABLED_PLAN: continue
             if plan_name in done: continue
             eq_real, eq_live, _ = self.equity(plan_name, live_by)
             unverified=[i for i,m in self.st["positions"].items()
@@ -5019,181 +4473,6 @@ class Engine:
                     except Exception as e:
                         self.errors.append({"inst":inst,"error":str(e)[:120]})
                 done.add(plan_name); self.st["fail_line_plans"]=sorted(done)
-    def _check_m3_terminal(self, live_by):
-        """M3终局:目标230触达/失败175/截止24:00到点,恒停开全平。
-        置m3_terminal_stop持久化,stop_all_close负责全平含孤儿;
-        resume不得解除。返回reason或None。"""
-        if self.st.get("m3_terminal_stop"):
-            return self.st.get("m3_terminal_reason")
-        if not self.st.get("m3_reset_done"):
-            return None
-        reason = None
-        eq_real, eq_live, _ = self.equity(M3_PLAN, live_by)
-        unverified = [i for i, m in self.st["positions"].items()
-                      if m["plan"] == M3_PLAN and i not in live_by]
-        if m3_deadline_passed():
-            reason = "m3_deadline"
-        elif eq_live >= M3_TARGET:
-            reason = "m3_target_hit"
-        elif eq_live <= M3_FAIL_LINE and (
-                not unverified or eq_real <= M3_FAIL_LINE):
-            reason = "m3_fail_line"
-        if not reason:
-            return None
-        self.st["m3_terminal_stop"] = True
-        self.st["m3_terminal_reason"] = reason
-        self.st["m3_terminal_at"] = now_iso()
-        self.st["stopped"] = True
-        self.st.setdefault("stopped_at", now_iso())
-        self.paused_open = True; self.close_only = True; self.stopped = True
-        self.log({"action": "m3_terminal_stop", "plan": M3_PLAN,
-                  "reason": reason, "equity_live": round(eq_live, 4),
-                  "target": M3_TARGET, "fail_line": M3_FAIL_LINE,
-                  "deadline": M3_DEADLINE_ISO})
-        return reason
-
-    def _m3_reset_once(self, live):
-        """M3首次运行一次性归档M2并重置:归档state/snapshot/log/
-        control到archive/m2-archive-<ts>,旧仓全平确认零仓后重置
-        南200/北0禁用,清pending/cooldown/realized/fees,清旧
-        control基线。归档失败fail-closed不开仓;标记防重复归档。"""
-        if self.st.get("m3_reset_done"):
-            return True
-        if self.cfg.dry_run or not self.cfg.keys_ok:
-            # 无密钥/dry不归档不重置;旧M2状态由reset_pending闸停开
-            return True
-        import shutil
-        arch = self.st.get("m3_archive_pending_dir")
-        if not arch:
-            ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            arch = os.path.join(HERE, "archive", f"m2-archive-{ts}")
-            self.st["m3_archive_pending_dir"] = arch
-        control_path = getattr(self, "control_path", None) or \
-            os.path.join(HERE, CONTROL_FILENAME)
-        try:
-            os.makedirs(arch, exist_ok=True)
-            for src in (self.store.path, self.snapshot_path,
-                        self.log_path, control_path):
-                if os.path.exists(src):
-                    shutil.copyfile(src, os.path.join(
-                        arch, os.path.basename(src)))
-            # 归档清单:证明M2状态/记录已一次性归档
-            with open(os.path.join(arch, "M2_ARCHIVE_MANIFEST.json"),
-                      "w", encoding="utf-8") as f:
-                json.dump({"round_archived": "M2", "new_round": M3_ROUND,
-                           "archived_at": now_iso(),
-                           "version": VERSION}, f, ensure_ascii=False)
-        except Exception as e:
-            self.log({"action": "m3_archive_failed",
-                      "error": str(e)[:150], "archive": arch})
-            return False
-        # 取消全部algo保护(best effort,失败记录不阻断平仓)
-        try:
-            algos = []
-            for ot in ("oco", "conditional", "trigger", "move_order_stop"):
-                try:
-                    algos += self.client.request(
-                        "GET",
-                        f"/api/v5/trade/orders-algo-pending?ordType={ot}",
-                        private=True) or []
-                except Exception:
-                    pass
-            if algos:
-                self.client.request(
-                    "POST", "/api/v5/trade/cancel-algos",
-                    [{"instId": a["instId"], "algoId": a["algoId"]}
-                     for a in algos if a.get("algoId")], private=True)
-                self.log({"action": "m3_algos_cancelled",
-                          "count": len(algos)})
-        except Exception as e:
-            self.log({"action": "m3_algo_cancel_failed",
-                      "error": str(e)[:150]})
-        for p in live:
-            inst = p["instId"]
-            meta = self.st["positions"].get(inst) or {
-                "plan": M3_PLAN,
-                "side": "long" if float(p.get("pos") or 0) > 0 else "short",
-                "sz": abs(float(p.get("pos") or 0)),
-                "margin_est": float(p.get("margin") or 0),
-                "leverage": int(float(p.get("lever") or 25))}
-            if p.get("posSide") in ("long", "short"):
-                meta["side"] = p["posSide"]
-            try:
-                self.close_position(inst, meta, "m3_reset_close_all",
-                                    abs(float(p["pos"])))
-            except OkxError as e:
-                if "51169" not in str(e):
-                    self.log({"action": "m3_reset_close_failed",
-                              "inst": inst, "error": str(e)[:150]})
-                    return False
-            except Exception as e:
-                self.log({"action": "m3_reset_close_failed",
-                          "inst": inst, "error": str(e)[:150]})
-                return False
-        try:
-            remain = self.client.positions()
-        except Exception:
-            return False
-        if remain:
-            self.log({"action": "m3_reset_wait_empty",
-                      "remain": [r["instId"] for r in remain]})
-            return False
-        # 旧control nonce基线:归档后清旧命令,新一键命令新nonce生效
-        old_nonce = None
-        try:
-            with open(control_path, encoding="utf-8") as f:
-                old_nonce = (json.load(f) or {}).get("nonce")
-        except Exception:
-            pass
-        keep_sim = self.st.get("simulated_coins")
-        keep_bad = list(self.st.get("untradable_coins", []))
-        if "ASTS" not in keep_bad:
-            keep_bad.append("ASTS")
-        from .config_migrate import default_state
-        self.st = default_state()
-        self.st.update(
-            round=M3_ROUND, m3_reset_done=True, m3_started_at=now_iso(),
-            m2_archive_dir=arch, m2_reset_done=True,
-            simulated_coins=keep_sim, untradable_coins=keep_bad,
-            fail_line_plans=[], realized={M3_PLAN: 0.0,
-                                          M3_DISABLED_PLAN: 0.0},
-            fees={}, fees_est={}, fee_events={}, fee_events_real={},
-            funding={}, pending_realized=[], cooldown_until={},
-            positions={}, control_stop=False,
-            control_consumed_nonce=old_nonce, stopped=False,
-            m3_terminal_stop=False)
-        self.control_stop = False
-        self.paused_open = False; self.close_only = False
-        self.stopped = False
-        self.ledger = SafeLedger(self.st, self.log)
-        self.recent = []
-        self._open_diag = {}
-        try:
-            with open(self.log_path, "w", encoding="utf-8") as f:
-                pass
-        except OSError:
-            pass
-        # 写control基线文件(非停机命令);失败靠consumed_nonce防重放
-        try:
-            import uuid
-            baseline = {"action": "m3_baseline", "ts": time.time(),
-                        "source": "m3_reset", "round": M3_ROUND,
-                        "nonce": uuid.uuid4().hex}
-            atomic_write_json(control_path, baseline)
-            self.st["control_consumed_nonce"] = baseline["nonce"]
-            self._control_mtime = os.path.getmtime(control_path)
-        except Exception as e:
-            self.log({"action": "m3_control_baseline_failed",
-                      "error": str(e)[:150]})
-        self.st["m3_just_reset"] = True
-        self.log({"action": "m3_reset_done", "archive": arch,
-                  "round": M3_ROUND, "initial": M3_INITIAL,
-                  "target": M3_TARGET, "fail_line": M3_FAIL_LINE,
-                  "deadline": M3_DEADLINE_ISO,
-                  "disabled_plan": M3_DISABLED_PLAN})
-        self.store.save(self.st)
-        return True
-
     def _m2_reset_once(self, live):
         """M2首次运行一次性推翻重开:归档旧state/快照/日志,平全部旧仓(含孤儿),
         取消保护单,重置南150/北1000全新账本。平仓未确认空仓前不重置、下轮重试。"""
@@ -5268,9 +4547,7 @@ class Engine:
         """M2-2.29停机全平:live全量(含孤儿)撤保护后市价全平。
         close_position中央闸排pending入账;失败保留跟踪30s重试。"""
         self.st["stopped"] = True
-        self.st["stop_reason"] = STOP_REASON if STOP_ALL else (
-            self.st.get("m3_terminal_reason")
-            if self.st.get("m3_terminal_stop") else "one_click_stop_all")
+        self.st["stop_reason"] = STOP_REASON if STOP_ALL else "one_click_stop_all"
         self.st.setdefault("stopped_at", now_iso())
         retry = self.st.setdefault("stop_retry_until", {})
         for inst, p in list(live_by.items()):
@@ -5281,7 +4558,8 @@ class Engine:
                 coin = inst.split("-")[0]
                 _pend = next((q for q in self.st.get("pending_realized") or []
                               if q.get("inst") == inst and not q.get("partial")), None)
-                plan = M3_PLAN
+                plan = (_pend or {}).get("plan") or (
+                    "nantianmen" if coin in NAN_COINS else "beitianmen")
                 side = p.get("posSide") if p.get("posSide") in ("long", "short") else (
                     "long" if float(p.get("pos") or 0) > 0 else "short")
                 meta = {"plan": plan, "side": side,

@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3-3.2"
+ENGINE_VERSION = "M3-3.3"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -49,12 +49,13 @@ CONTROL_FILENAME = "control.json"
 CONTROL_STOP_ACTION = "stop_all_close"
 CONTROL_RESUME_ACTION = "resume"
 
-def write_control_command(action, source="gui_button", path=None):
-    """写本地控制命令(GUI按钮/bat同格式)。原子写防引擎读半截。"""
+def write_control_command(action, source="gui_button", path=None, **extra):
+    """写本地控制命令(GUI按钮/bat同格式)。原子写防引擎读半截。
+    approve/reject_booking带inst/pos_id人工处置隔离待核。"""
     import uuid
     path = path or os.path.join(HERE, CONTROL_FILENAME)
     cmd = {"action": action, "ts": time.time(), "source": source,
-           "nonce": uuid.uuid4().hex}
+           "nonce": uuid.uuid4().hex, **extra}
     atomic_write_json(path, cmd)
     return cmd
 
@@ -69,7 +70,17 @@ M3_DERISK_EQ = 185.0
 M3_STOP_OPEN_EQ = 180.0
 M3_PROTECT_EQ = 220.0
 M3_CORE_COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LTC"]
+# M3-3.3选币白名单不变量(用户追加):仅此10币可开/加/轮动/豁免/
+# 探针,扫盘只在白名单内排名;核心7币core,BCH/DOT/TRX走探针槽。
+# NEAR/ALGO/XPL/AAVE等非白名单全路径挡;存量非白名单仓管理/
+# 平仓/落袋/硬砍不受挡,仅禁加仓与退出后重开(不进_is_blacklisted,
+# 防存量被误判隔离强平)。
+M3_WHITELIST = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LTC",
+                "BCH", "DOT", "TRX"]
+M3_WHITELIST_SET = set(M3_WHITELIST)
 M3_BANNED_COINS = {"ASTS"}
+def m3_whitelist_ok(coin):
+    return str(coin or "").split("-")[0] in M3_WHITELIST_SET
 M3_MAX_POSITIONS = 3
 M3_MAX_CORE = 2
 M3_MAX_PROBE = 1
@@ -322,11 +333,11 @@ NAN_COINS.update(MAJOR_COINS)
 # 仅供旧纯函数回归,运行路径恒禁用/零仓(snapshot/equity/open闸)。
 PLANS["nantianmen"].update(initial=M3_INITIAL, target=M3_TARGET,
     fail_line=M3_FAIL_LINE, max_positions=M3_MAX_POSITIONS,
-    coins=list(M3_CORE_COINS), budget_floor=120, deploy_pct=0.60,
+    coins=list(M3_WHITELIST), budget_floor=120, deploy_pct=0.60,
     max_margin=40, add_cap=40, leverage=35, strong_leverage=35,
     open_cap_hour=16, pocket_quarter_pct=0.12, pocket_min_peak=1.5,
     hard_cut_usdt=6.0, hard_cut_pct=0.20)
-NAN_COINS.clear(); NAN_COINS.update(M3_CORE_COINS)
+NAN_COINS.clear(); NAN_COINS.update(M3_WHITELIST)
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
 # 趋势顶的币南仓也应灵活腾仓参与，不要只等指令）：
@@ -345,7 +356,8 @@ def rank_universe(tickers, exclude_coins):
         if not inst.endswith("-USDT-SWAP"):
             continue
         coin = inst.split("-")[0]
-        if coin in exclude_coins or coin in STOCK_TOKENS or coin in M3_BANNED_COINS:
+        # 扫盘只在白名单内排名(BTC/ETH虽在STOCK_TOKENS旧表,白名单优先)
+        if coin not in M3_WHITELIST_SET or coin in exclude_coins:
             continue
         try:
             last, op = float(r["last"]), float(r["open24h"])
@@ -363,7 +375,7 @@ def rank_universe(tickers, exclude_coins):
                      "vol_m": round(vol / 1e6, 1),
                      "scan_score": round(abs(chg) * math.log10(vol / 1e6), 4)})
     rows.sort(key=lambda x: -x["scan_score"])
-    return rows[:36]  # M2-2.10:03:34全空候选被冷却吃光,北池24->36
+    return rows[:10]  # 白名单10币内排名
 
 def _iso_ms(value):
     try:
@@ -461,6 +473,176 @@ def _booking_isolation_reason(h, item, st=None):
     if planned>0 and pnl < -(planned*2+0.5):
         return "loss_exceeds_planned_risk_tolerance"
     return ""
+
+# M3-3.3 NEAR真pending/冷却/压力定额(12:04巡检后):
+# 数字:探针名义206.4/保证金10.32/20x/entry2.15,planned_risk1.454
+# =>SL距约0.60%(1.454/206.4-0.1%费),hard_cut线2x=2.908;9秒est
+# -5.8971对应逆向2.857%=4.7xSL距/约4.7ATR。planned_risk只假设
+# 按SL价成交+往返费,无跳空/滑点尾部:mark触发后市价成交可远穿
+# SL,硬砍线被一跳穿透时upl已-5.9,砍仓动作本身救不回尾部。
+# 根源类:①定额用SL距不用压力距;②隔离pending无终局(booking_
+# quarantined排除100/150轮丢弃=无限挂,且不登记冷却,600s冷却从
+# hard_cut起算在待核期间先过期,终局后可立即重开scan首位);
+# ③冷却登记靠各调用方自觉(queue est亏损/隔离/终局不登记,
+# open_position入口无冷却/pending终闸,轮动只查cooldown_until);
+# ④更正行只在log当刻进recent,snapshot取recent[-80:]+ts>=m3_
+# started过滤,重启/挤出后行消失,空间白名单又丢未知action。
+# 不变量:①探针/核心名义按压力亏损反推(见m3_stress_terms),
+# ATR过大/流动性差降额或不开,保证金下限靠降杠杆满足不顶名义;
+# ②隔离pending恒有终局:强证据超帽=confirmed待人工,control
+# approve_booking/reject_booking人工处置,超时归档
+# quarantined_bookings(不自动入账超帽亏损、不无限挂pending),
+# 强证据未入账亏损按保守权益扣减派生梯度/停开,realized_cum
+# 不动;弱证据超时归档不扣保守权益;归档后人工仍可批准入账/
+# 驳回终局;③输家冷却中央登记(queue est亏/hard_cut/隔离/终局
+# 入账亏/归档/驳回),同opened_at只计一次streak,until单调,
+# scan/候选/轮动/open_position全路径挡,强信号不豁免;
+# ④snapshot recent_actions恒含ledger_corrections合成更正行
+# (字段齐,correction_id去重),不依赖recent窗口。
+LOSER_CLOSE_REASONS = {"hard_cut", "crash_de_risk", "m3_trend_invalid",
+    "time_stop", "missing_fallback", "quarantine_force_close",
+    "margin_deviation_abort", "no_protection_abort", "fail_line_close",
+    "m3_derisk_185"}
+QUARANTINE_STRONG_WINDOW_S = 1800   # 强证据超帽待人工30分钟
+QUARANTINE_WEAK_WINDOW_S = 3600     # 弱证据待强证据60分钟
+CONTROL_APPROVE_BOOKING = "approve_booking"
+CONTROL_REJECT_BOOKING = "reject_booking"
+
+def register_loser_cooldown(st, inst, plan=None, side=None, reason="",
+                            pnl=None, now=None, opened_at=None):
+    """中央输家冷却登记(纯函数):同opened_at同一仓只计一次streak
+    (queue/hard_cut/入账/隔离多路径登记不连环升级),until单调max,
+    连砍>=2拉黑4h。返回until。"""
+    now = now or time.time()
+    plan = plan or M3_PLAN
+    hist = st.setdefault("hard_cut_history", {})
+    rec = hist.get(inst) or {}
+    same_event = bool(opened_at and rec.get("last_opened_at") == opened_at)
+    if same_event:
+        streak = int(rec.get("streak", 0)) or 1
+    elif now - float(rec.get("last_ts", 0) or 0) <= 4 * 3600 and rec:
+        streak = int(rec.get("streak", 0)) + 1
+    else:
+        streak = 1
+    cd = 14400 if streak >= 2 else (1800 if plan == "beitianmen" else 600)
+    until = max(float(rec.get("until") or 0), now + cd)
+    hist[inst] = {"streak": streak, "last_ts": max(now, float(rec.get("last_ts") or 0)),
+                  "side": side or rec.get("side"), "plan": plan,
+                  "until": until, "reason": reason or rec.get("reason"),
+                  "pnl": pnl if pnl is not None else rec.get("pnl"),
+                  "last_opened_at": opened_at or rec.get("last_opened_at")}
+    cds = st.setdefault("cooldown_until", {})
+    cds[inst] = max(float(cds.get(inst, 0)), until)
+    return until
+
+def ensure_pending_loser_cooldowns(st, now=None):
+    """存量pending est亏损/hard_cut无冷却时补登记(NEAR更正重排/
+    3.2存量):pending待核期间冷却不得先过期。返回补登记inst列表。"""
+    now = now or time.time(); out = []
+    for q in st.get("pending_realized") or []:
+        if q.get("partial") or not q.get("inst"):
+            continue
+        est = q.get("est_pnl")
+        if (est is not None and float(est) < 0) or q.get("reason") in LOSER_CLOSE_REASONS \
+                or q.get("booking_quarantined"):
+            register_loser_cooldown(st, q["inst"], q.get("plan"), q.get("side"),
+                q.get("reason") or "pending_est_loss", est, now, q.get("opened_at"))
+            out.append(q["inst"])
+    return out
+
+def _quarantine_evidence(h, item):
+    """strong=可证明历史行属本仓(posId等,或cTime贴开仓+均价+方向);
+    weak=其余。强证据超帽亏损是真亏损待人工,弱证据金额不可信。"""
+    if item.get("pos_id") and str(h.get("posId") or "") == str(item["pos_id"]):
+        return "strong"
+    opened_ms = _iso_ms(item.get("opened_at"))
+    ctime = int(h.get("cTime") or 0)
+    entry = float(item.get("price") or item.get("entry_price") or 0)
+    oavg = float(h.get("openAvgPx") or 0)
+    hdir = str(h.get("direction") or h.get("posSide") or "")
+    if (opened_ms and ctime and abs(ctime - opened_ms) <= 300000
+            and entry and oavg and abs(oavg - entry) / entry <= 0.02
+            and (hdir not in ("long", "short") or not item.get("side")
+                 or hdir == item["side"])):
+        return "strong"
+    return "weak"
+
+def pending_conservative_loss(st, plan=None):
+    """pending估算亏损保守口径(12:24巡检):每币取est亏损与强证据
+    历史亏损大者(不双计),梯度185/180/175判断用realized+live
+    upl-此额。返回(total, per_inst dict)。"""
+    per = {}
+    for q in st.get("pending_realized") or []:
+        if q.get("partial") or (plan and q.get("plan") not in (None, plan)):
+            continue
+        if q.get("inst") in (st.get("positions") or {}):
+            continue  # held pending活仓upl已计live,est不双扣
+        loss = 0.0
+        if q.get("est_pnl") is not None and float(q["est_pnl"]) < 0:
+            loss = max(loss, -float(q["est_pnl"]))
+        hist = q.get("quarantine_history") or {}
+        if q.get("quarantine_evidence") == "strong" \
+                and hist.get("realizedPnl") is not None \
+                and float(hist["realizedPnl"]) < 0:
+            loss = max(loss, -float(hist["realizedPnl"]))
+        if loss:
+            per[q["inst"]] = max(per.get(q["inst"], 0.0), round(loss, 4))
+    for q in st.get("quarantined_bookings") or []:
+        if plan and q.get("plan") not in (None, plan):
+            continue
+        hist = q.get("quarantine_history") or {}
+        if q.get("quarantine_evidence") == "strong" \
+                and hist.get("realizedPnl") is not None \
+                and float(hist["realizedPnl"]) < 0:
+            per[q["inst"]] = max(per.get(q["inst"], 0.0),
+                                 round(-float(hist["realizedPnl"]), 4))
+    return round(sum(per.values()), 4), per
+
+def quarantined_unbooked(st, plan=None):
+    """隔离未入账清单(pending隔离+归档):强证据亏损保守扣减额。
+    返回(rows, conservative_loss_total)。realized_cum不因此改动。"""
+    rows, total = [], 0.0
+    items = [q for q in st.get("pending_realized") or []
+             if q.get("booking_quarantined")]
+    items += [q for q in st.get("quarantined_bookings") or []
+              if q.get("resolution_state") in (
+                  "terminal_unbooked_overdue", "awaiting_manual_overdue")]
+    for q in items:
+        if plan and q.get("plan") not in (None, plan):
+            continue
+        hist = q.get("quarantine_history") or {}
+        pnl = hist.get("realizedPnl")
+        strong = q.get("quarantine_evidence") == "strong"
+        loss = round(max(0.0, -float(pnl)), 4) if (strong and pnl is not None
+                                                   and float(pnl) < 0) else 0.0
+        total += loss
+        rows.append({"inst": q.get("inst"), "plan": q.get("plan"),
+                     "reason": q.get("quarantine_reason") or q.get("reason"),
+                     "evidence": q.get("quarantine_evidence"),
+                     "resolution_state": q.get("resolution_state")
+                         or "awaiting_manual",
+                     "est_pnl": q.get("est_pnl"),
+                     "history_realized_pnl": pnl,
+                     "planned_risk": q.get("planned_risk"),
+                     "posId": hist.get("posId") or q.get("pos_id"),
+                     "quarantine_since": q.get("quarantine_since"),
+                     "resolution_deadline_ts": q.get("resolution_deadline_ts"),
+                     "conservative_loss": loss,
+                     "amount_status": "隔离待核:未入账,强证据亏损已按保守权益扣减"
+                         if loss else "隔离待核:未入账,证据弱不扣保守权益"})
+    return rows, round(total, 4)
+
+def loser_cooldown_summary(st, now=None):
+    now = now or time.time(); out = []
+    for inst, rec in (st.get("hard_cut_history") or {}).items():
+        until = float((rec or {}).get("until") or 0)
+        if until > now:
+            out.append({"inst": inst, "until_ts": until,
+                        "remaining_s": round(until - now, 1),
+                        "streak": (rec or {}).get("streak"),
+                        "reason": (rec or {}).get("reason"),
+                        "side": (rec or {}).get("side")})
+    return sorted(out, key=lambda r: r["until_ts"])
 
 # M2-2.3落袋即时入账(证据:北ALGO pocket_quarter upl+18.803未进
 # realized_cum、pending0,权益中途低估且不可见;南SOL pocket+1.085同类)。
@@ -581,7 +763,7 @@ def south_opportunity_coins(scan, slots):
     空槽<3保持前6/3%,满仓轮动口径不变,不抢北仓正常候选。"""
     n, chg_min = (12, 0.02) if slots >= 3 else (6, 0.03)
     return [r["coin"] for r in (scan or [])[:n]
-            if r.get("coin") not in M3_BANNED_COINS
+            if r.get("coin") in M3_WHITELIST_SET
             and abs(float(r.get("chg24h") or 0)) >= chg_min]
 
 def notional_cap_for(plan_name, coin=None):
@@ -860,10 +1042,48 @@ def m3_risk_budget(kind, equity=None):
         base *= 0.5
     return round(base, 4)
 
+def m3_stress_terms(sig, kind):
+    """硬砍滑点/跳空压力预演(纯函数):压力逆向距取SL距倍数与ATR
+    倍数大者(NEAR 9秒2.857%=4.7xSL/4.7ATR,SL距定额必穿帽)。
+    探针:max(2.5SL,4ATR,1.2%);核心:max(1.5SL,2.5ATR,0.6%)。
+    滑点:探针max(0.1%,0.5ATR)/核心max(0.05%,0.25ATR),流动性
+    vol20h<2000万滑点x2、探针<500万不开;ATR探针>1.2%/核心>2%
+    不开(压力名义粉尘且跳空尾部不可控)。返回dict含rate=
+    压力距+滑点+往返费,名义恒按budget/rate反推。"""
+    sig = sig or {}
+    atr = float(sig.get("atr_pct") or 0)
+    sl = m3_sl_pct(atr)
+    vol = sig.get("vol_quote_20h")
+    vol = float(vol) if vol is not None else None
+    if kind == "probe":
+        if atr > 0.012:
+            return {"ok": False, "reason": "probe_atr_too_high_stress",
+                    "atr_pct": atr, "sl_pct": sl}
+        if vol is not None and vol < 5_000_000:
+            return {"ok": False, "reason": "probe_liquidity_too_low_stress",
+                    "atr_pct": atr, "sl_pct": sl, "vol_quote_20h": vol}
+        stress = max(2.5 * sl, 4 * atr, 0.012)
+        slip = max(0.001, 0.5 * atr)
+    else:
+        if atr > 0.02:
+            return {"ok": False, "reason": "core_atr_too_high_stress",
+                    "atr_pct": atr, "sl_pct": sl}
+        stress = max(1.5 * sl, 2.5 * atr, 0.006)
+        slip = max(0.0005, 0.25 * atr)
+    if vol is not None and vol < 20_000_000:
+        slip *= 2
+    rate = stress + slip + 2 * TAKER_FEE_RATE
+    return {"ok": True, "reason": "", "atr_pct": atr, "sl_pct": sl,
+            "stress_move_pct": round(stress, 6),
+            "slippage_pct": round(slip, 6), "stress_rate": round(rate, 6),
+            "vol_quote_20h": vol}
+
 def m3_position_risk(meta, notional=None):
-    """单仓计划风险:优先meta.planned_risk(开仓/加仓/落袋同步缩放),
-    缺失按名义*(SL距+往返费率0.1%)估算,绝不记0低估总风险。"""
+    """单仓风险(总帽口径):优先stress_risk(压力亏损),旧仓无则
+    planned_risk,缺失按名义*(SL距+往返费)估算,绝不记0。"""
     meta = meta or {}
+    if notional is None and meta.get("stress_risk") is not None:
+        return round(float(meta["stress_risk"] or 0), 4)
     if notional is None and meta.get("planned_risk") is not None:
         return round(float(meta["planned_risk"] or 0), 4)
     notional = float(notional if notional is not None
@@ -891,38 +1111,56 @@ def m3_slot_terms(positions, kind):
     return True, "", counts
 
 def m3_sizing(coin, sig, positions, equity=None):
-    """ATR反推名义额:名义*(SL距+往返费)<=单笔帽且总风险<=6U。
-    开仓/轮动后开仓/探针共用;加仓走m3_add_terms同口径。"""
+    """压力反推名义额:名义*stress_rate<=单笔帽且总压力风险<=6U。
+    planned_risk仍为SL口径(硬砍线/隔离容差基准),stress_risk为
+    预算口径。开仓/轮动/探针共用;加仓m3_add_terms同口径。"""
     sig = sig or {}
     kind = m3_kind_for_coin(coin, sig)
     sl = m3_sl_pct(sig.get("atr_pct"))
+    stress = m3_stress_terms(sig, kind)
     existing = m3_total_risk(positions)
     budget = min(m3_risk_budget(kind, equity), M3_TOTAL_RISK - existing)
     out = {"kind": kind, "sl_pct": sl, "existing_risk": existing,
            "risk_budget": round(max(budget, 0.0), 4),
-           "leverage_cap": m3_leverage_cap(sl)}
+           "leverage_cap": m3_leverage_cap(sl),
+           "stress_move_pct": stress.get("stress_move_pct"),
+           "slippage_pct": stress.get("slippage_pct"),
+           "stress_rate": stress.get("stress_rate")}
+    if coin not in M3_WHITELIST_SET:
+        return {**out, "ok": False, "reason": "m3_not_whitelisted",
+                "max_notional": 0.0}
     if coin in M3_BANNED_COINS:
         return {**out, "ok": False, "reason": "m3_banned_coin",
+                "max_notional": 0.0}
+    if not stress["ok"]:
+        return {**out, "ok": False, "reason": stress["reason"],
                 "max_notional": 0.0}
     if budget < 0.6:
         return {**out, "ok": False, "reason": "m3_total_risk_cap",
                 "max_notional": 0.0}
-    max_notional = min(budget / (sl + 2 * TAKER_FEE_RATE),
+    max_notional = min(budget / stress["stress_rate"],
                        notional_cap_for(M3_PLAN, coin))
     planned = max_notional * (sl + 2 * TAKER_FEE_RATE)
+    stress_risk = max_notional * stress["stress_rate"]
     return {**out, "ok": True, "reason": "",
             "max_notional": round(max_notional, 4),
             "planned_risk": round(planned, 4),
-            "total_risk_after": round(existing + planned, 4)}
+            "stress_risk": round(stress_risk, 4),
+            "total_risk_after": round(existing + stress_risk, 4)}
 
 def m3_add_terms(meta, current_notional, add_notional, positions,
                  equity=None):
     """加仓后整仓风险仍<=单笔帽且总风险<=6U;220/185/费用闸由
     调用方禁加。返回(ok,max_add_notional,whole_risk_after)。"""
     meta = meta or {}
+    _coin = str(meta.get("_inst") or meta.get("inst") or "").split("-")[0]
+    if _coin and _coin not in M3_WHITELIST_SET:
+        return False, 0.0, round(m3_position_risk(meta), 4)  # 存量非白名单禁加仓
     kind = meta.get("m3_kind") or "core"
     sl = float(meta.get("m3_sl_pct") or meta.get("sl_pct") or 0.0035)
-    rate = sl + 2 * TAKER_FEE_RATE
+    rate = float(meta.get("m3_stress_rate") or 0) or \
+        m3_stress_terms({"atr_pct": meta.get("atr_pct") or sl}, kind).get(
+            "stress_rate") or (sl + 2 * TAKER_FEE_RATE)
     cap = m3_risk_budget(kind, equity)
     others = m3_total_risk(positions, exclude_inst=meta.get("_inst"))
     # others含本仓旧风险时以整仓新风险替换:总帽房间=6-他人风险
@@ -959,7 +1197,7 @@ def m3_trend_ok(sig):
     return True, ""
 
 def m3_rotate_terms(sig, weak_notional=0.0):
-    """轮动目标预期(探针名义*1ATR)须覆盖2倍往返费
+    """轮动目标预期(压力定额探针名义*1ATR)须覆盖2倍往返费
     (新仓往返费+旧仓平仓费)。返回(ok,expected,cost2x)。"""
     coin = str((sig or {}).get("inst") or "").split("-")[0]
     terms = m3_sizing(coin, sig, {})
@@ -1073,6 +1311,12 @@ class SafeLedger(Ledger):
                 return False
         elif any(not q.get("partial") and q.get("inst") == inst
                  for q in self.st["pending_realized"]):  # M2-2.17同币恒一笔,不看opened_at(孤儿重置绕过)
+            # M3-3.3重复queue(hard_cut调用方)同样中央登记冷却,
+            # 同opened_at去重streak,不靠首排路径自觉
+            if (est_pnl is not None and float(est_pnl) < 0) or reason in LOSER_CLOSE_REASONS:
+                register_loser_cooldown(self.st, inst, meta.get("plan"),
+                    meta.get("side"), reason or "pending_est_loss",
+                    est_pnl, opened_at=meta.get("opened_at"))
             return False  # 同一仓只排一次全平 pending，防积压重复对账
         else:
             # M2-2.16全平pending排队即吸收未入账落袋pending(BCH双
@@ -1083,6 +1327,8 @@ class SafeLedger(Ledger):
             {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
              "round": meta.get("round") or self.st.get("round"),
              "planned_risk": meta.get("planned_risk"), "risk_budget": meta.get("risk_budget"),
+             "stress_risk": meta.get("stress_risk"),
+             "m3_stress_rate": meta.get("m3_stress_rate"),
              "m3_kind": meta.get("m3_kind"), "side": meta.get("side"),
              "price": meta.get("price"), "entry_price": meta.get("price"),
              "margin_est": meta.get("margin_est"), "notional": meta.get("notional"),
@@ -1101,6 +1347,17 @@ class SafeLedger(Ledger):
                           "fee_source": extra.get("close_fee_source"),
                           "fee_counted_elsewhere": True})
         self.log(_qlog)
+        # M3-3.3中央输家冷却:est亏损/hard_cut类平仓排队即登记,
+        # 不等入账(隔离待核期间冷却先过期=终局后立即重开根源)
+        if not partial and ((est_pnl is not None and float(est_pnl) < 0)
+                            or reason in LOSER_CLOSE_REASONS):
+            _until = register_loser_cooldown(self.st, inst, meta.get("plan"),
+                meta.get("side"), reason or "pending_est_loss", est_pnl,
+                opened_at=meta.get("opened_at"))
+            self.log({"action": "loser_cooldown_registered", "inst": inst,
+                      "plan": meta.get("plan"), "reason": reason,
+                      "est_pnl": est_pnl, "cooldown_until_ts": _until,
+                      "amount_status": "输家冷却已登记:强信号不豁免"})
         return True
 
     def drop_pocket_pendings(self, inst, opened_at=None):
@@ -1148,7 +1405,103 @@ class SafeLedger(Ledger):
                       "amount_status": "已核销:终局入账已计,估算不再挂账"})
         return len(resolved)
 
+    def _booking_decision(self, item, h=None):
+        """人工处置(control approve/reject_booking):按inst+posId匹配,
+        posId为空只认强证据行。返回decision dict或None。"""
+        for d in self.st.get("booking_decisions") or []:
+            if d.get("inst") != item.get("inst") or d.get("consumed"):
+                continue
+            dpos = str(d.get("pos_id") or "")
+            hpos = str((h or {}).get("posId") or
+                       (item.get("quarantine_history") or {}).get("posId") or "")
+            if dpos and hpos and dpos != hpos:
+                continue
+            if not dpos and h is not None and _quarantine_evidence(h, item) != "strong":
+                continue
+            return d
+        return None
+
+    def sweep_quarantine_timeouts(self, now=None):
+        """隔离超时终局:pending隔离到期归档quarantined_bookings,
+        不自动入账、不无限挂;强证据亏损保守权益继续扣减,人工
+        approve/reject仍可处置归档项。终局即刷新输家冷却。"""
+        now = now or time.time(); moved = 0
+        for item in list(self.st.get("pending_realized") or []):
+            if not item.get("booking_quarantined"):
+                continue
+            deadline = float(item.get("resolution_deadline_ts") or 0)
+            if not deadline or now < deadline:
+                continue
+            self.st["pending_realized"].remove(item)
+            item["resolution_state"] = "terminal_unbooked_overdue"
+            item["archived_at"] = now_iso()
+            self.st.setdefault("quarantined_bookings", []).append(item)
+            register_loser_cooldown(self.st, item["inst"], item.get("plan"),
+                item.get("side"), "quarantine_terminal_unbooked",
+                (item.get("quarantine_history") or {}).get("realizedPnl"),
+                now, item.get("opened_at"))
+            self.log({"action": "pending_quarantine_terminal_unbooked",
+                      "plan": item.get("plan"), "inst": item["inst"],
+                      "reason": item.get("quarantine_reason"),
+                      "evidence": item.get("quarantine_evidence"),
+                      "history_realized_pnl": (item.get("quarantine_history")
+                                               or {}).get("realizedPnl"),
+                      "planned_risk": item.get("planned_risk"),
+                      "posId": (item.get("quarantine_history") or {}).get("posId"),
+                      "realized_pnl": None,
+                      "amount_status": "隔离超时终局:未入账归档待人工,强证据亏损保守权益扣减",
+                      "detail": "隔离待核超时未入账归档,待人工批准/驳回"})
+            moved += 1
+        return moved
+
+    def resolve_quarantine_decisions(self):
+        """归档项人工处置:approve重排pending(带存档历史行,下轮
+        book_history强证据入账);reject终局移除归档不入账,历史
+        posId记counted防再消费。pending项处置在book_history内。"""
+        acted = 0
+        for item in list(self.st.get("quarantined_bookings") or []):
+            d = self._booking_decision(item, item.get("quarantine_history"))
+            if not d:
+                continue
+            d["consumed"] = True; acted += 1
+            self.st["quarantined_bookings"].remove(item)
+            if d.get("decision") == "approve":
+                item.pop("resolution_state", None)
+                item["booking_approved_manual"] = True
+                item["resolution_deadline_ts"] = time.time() + QUARANTINE_STRONG_WINDOW_S
+                self.st.setdefault("pending_realized", []).append(item)
+                self.log({"action": "booking_quarantine_approved_manual",
+                          "plan": item.get("plan"), "inst": item["inst"],
+                          "posId": (item.get("quarantine_history") or {}).get("posId"),
+                          "realized_pnl": None,
+                          "amount_status": "人工批准:待历史行入账"})
+            else:
+                hist = item.get("quarantine_history") or {}
+                if hist.get("posId"):
+                    counted = set(self.st.get("counted_pos_ids") or [])
+                    counted.add(_counted_key(hist))
+                    self.st["counted_pos_ids"] = list(counted)[-500:]
+                self.st.setdefault("fee_pre_counted", {}).pop(item["inst"], None)
+                _clear_pocket_booked(self.st, item["inst"], item.get("opened_at"))
+                register_loser_cooldown(self.st, item["inst"], item.get("plan"),
+                    item.get("side"), "quarantine_rejected_manual",
+                    hist.get("realizedPnl"), opened_at=item.get("opened_at"))
+                self.log({"action": "booking_quarantine_rejected_manual",
+                          "plan": item.get("plan"), "inst": item["inst"],
+                          "posId": hist.get("posId"),
+                          "history_realized_pnl": hist.get("realizedPnl"),
+                          "realized_pnl": None,
+                          "amount_status": "人工驳回终局:不入账,保守扣减解除",
+                          "detail": "隔离待核人工驳回,不入账"})
+        return acted
+
     def book_history(self, hist_rows, tracked_insts=None):
+        self.resolve_quarantine_decisions()
+        hist_rows = list(hist_rows or [])
+        for _q in self.st.get("pending_realized") or []:
+            _qh = _q.get("quarantine_history")
+            if _q.get("booking_approved_manual") and _qh and _qh not in hist_rows:
+                hist_rows.append(_qh)  # 归档批准:存档历史行即入账证据
         tracked = set(tracked_insts or [])
         counted = set(self.st["counted_pos_ids"])
         booked = 0
@@ -1214,18 +1567,11 @@ class SafeLedger(Ledger):
                           "pocket_booked_cleared": _cleared,
                           "amount_status": "已入账金额回传" if _h else "金额未回传"})
                 if _h and float(_h[0].get("realizedPnl") or 0) < 0:
-                    _cd = 1800 if item.get("plan") == "beitianmen" else 600
-                    self.st["cooldown_until"][item["inst"]] = max(
-                        float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + _cd)
-                    # M2-2.22输家登记全路径:already_counted旧版只写
-                    # cooldown_until不写hard_cut_history,豁免可绕过
-                    _rec0 = self.st.setdefault("hard_cut_history", {}).get(item["inst"], {})
-                    self.st["hard_cut_history"][item["inst"]] = {
-                        "streak": int(_rec0.get("streak", 0)) or 1,
-                        "last_ts": time.time(), "side": _rec0.get("side"),
-                        "plan": item.get("plan"),
-                        "until": max(float(_rec0.get("until") or 0),
-                                     time.time() + _cd)}
+                    register_loser_cooldown(self.st, item["inst"],
+                        item.get("plan"), item.get("side"),
+                        "pending_already_counted_loss",
+                        float(_h[0].get("realizedPnl") or 0),
+                        opened_at=item.get("opened_at"))
                 if item.get("reason") in ROTATE_REASONS:  # M2-2.14入账盈亏回写轮动史,输家不豁免
                     _register_rotate_cooldown(self.st, item["inst"],
                         item.get("plan"), None, item.get("reason"),
@@ -1237,14 +1583,47 @@ class SafeLedger(Ledger):
                 continue
             opened_ms = _iso_ms(item.get("opened_at"))
             queued_ms = _iso_ms(item.get("queued_at"))
+            # M3-3.3人工驳回pending隔离:终局不入账(归档项同理)
+            _rej_d = self._booking_decision(item)
+            if _rej_d and _rej_d.get("decision") == "reject" \
+                    and item.get("booking_quarantined"):
+                _rej_d["consumed"] = True
+                _qh = item.get("quarantine_history") or {}
+                if _qh.get("posId"):
+                    counted.add(_counted_key(_qh))
+                    self.st["counted_pos_ids"] = list(counted)[-500:]
+                self.st["pending_realized"].remove(item)
+                self.st.setdefault("fee_pre_counted", {}).pop(item["inst"], None)
+                _clear_pocket_booked(self.st, item["inst"], item.get("opened_at"))
+                register_loser_cooldown(self.st, item["inst"], item.get("plan"),
+                    item.get("side"), "quarantine_rejected_manual",
+                    _qh.get("realizedPnl"), opened_at=item.get("opened_at"))
+                self.log({"action": "booking_quarantine_rejected_manual",
+                          "plan": item.get("plan"), "inst": item["inst"],
+                          "posId": _qh.get("posId"),
+                          "history_realized_pnl": _qh.get("realizedPnl"),
+                          "realized_pnl": None,
+                          "amount_status": "人工驳回终局:不入账,保守扣减解除",
+                          "detail": "隔离待核人工驳回,不入账"})
+                continue
             cand = []
             for h in hist_rows:
                 if h.get("instId") != item["inst"]:
                     continue
                 if _hist_counted(counted, h, opened_ms):
                     continue
-                if _booking_isolation_reason(h, item, self.st):
-                    continue
+                _iso_r = _booking_isolation_reason(h, item, self.st)
+                if _iso_r:
+                    # 人工批准只放行强证据超帽亏损,其余隔离原因恒挡
+                    _appr = self._booking_decision(item, h)
+                    if not (_iso_r == "loss_exceeds_planned_risk_tolerance"
+                            and _quarantine_evidence(h, item) == "strong"
+                            and ((_appr and _appr.get("decision") == "approve")
+                                 or item.get("booking_approved_manual"))):
+                        continue
+                    if _appr:
+                        _appr["consumed"] = True
+                    item["booking_approved_manual"] = True
                 u_time = int(h.get("uTime") or 0)
                 if u_time <= opened_ms:
                     continue
@@ -1280,6 +1659,8 @@ class SafeLedger(Ledger):
                           "fee": round(abs(float(h0.get("fee") or 0)), 4), "fee_source": "real",
                           "funding_fee": round(float(h0.get("fundingFee") or 0), 4),
                           "posId": h0.get("posId"), "match": "full_close_history",
+                          "quarantine_approved_manual": bool(
+                              item.get("booking_approved_manual")),
                           "fee_added_to_cum": _fee_added})
                 _audit = loss_exceeds_margin_audit(pnl_total, item.get("margin_est"),
                     h0.get("openAvgPx"), h0.get("closeAvgPx"), h0.get("fee"))
@@ -1289,20 +1670,10 @@ class SafeLedger(Ledger):
                         float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + 24 * 3600)
                     self.log({"action": "loss_exceeds_margin_alarm", "inst": item["inst"],
                               "plan": plan, "spec_cooldown_h": 24, **_audit})
-                if pnl_total < 0:  # M2-2.2 pending亏损入账同样登记冷却,全路径一致
-                    _cd = 1800 if plan == "beitianmen" else 600
-                    self.st["cooldown_until"][item["inst"]] = max(
-                        float(self.st["cooldown_until"].get(item["inst"], 0)), time.time() + _cd)
-                    _rec = self.st.setdefault("hard_cut_history", {}).get(item["inst"], {})
-                    _streak = int(_rec.get("streak", 0)) + 1 if time.time() - float(_rec.get("last_ts", 0)) <= 4 * 3600 else 1
-                    self.st["hard_cut_history"][item["inst"]] = {
-                        "streak": _streak, "last_ts": time.time(),
-                        "side": _rec.get("side"), "plan": plan,
-                        "until": time.time() + _cd}
-                    if _streak >= 2:
-                        self.st["cooldown_until"][item["inst"]] = max(
-                            float(self.st["cooldown_until"].get(item["inst"], 0)),
-                            time.time() + 14400)
+                if pnl_total < 0:  # 入账终局刷新冷却(待核期间旧冷却过期不放行)
+                    register_loser_cooldown(self.st, item["inst"], plan,
+                        item.get("side"), item.get("reason") or "pending_booked_loss",
+                        pnl_total, opened_at=item.get("opened_at"))
                 if item.get("reason") in ROTATE_REASONS:  # M2-2.14同上,亏损轮动史pnl为负
                     # 盈利轮动入账登记冷却(平仓瞬间已登记则单调延长;
                     # 旧版pending/状态丢失时此为最后防线)
@@ -1316,18 +1687,54 @@ class SafeLedger(Ledger):
                 _iso=[(h,_booking_isolation_reason(h,item,self.st)) for h in hist_rows
                       if h.get("instId")==item["inst"] and _booking_isolation_reason(h,item,self.st)
                       and int(h.get("uTime") or 0)>opened_ms]
-                if _iso and not item.get("booking_quarantined"):
+                if _iso:
+                    # 强证据行优先(真历史),其次最新;旧版取_iso[0]任意行
+                    _iso.sort(key=lambda x: (
+                        _quarantine_evidence(x[0], item) == "strong",
+                        x[1] == "loss_exceeds_planned_risk_tolerance",
+                        int(x[0].get("uTime") or 0)), reverse=True)
+                    _h_iso, _r_iso = _iso[0]
+                    _ev = _quarantine_evidence(_h_iso, item)
+                    _was = bool(item.get("booking_quarantined"))
+                    _was_ev = item.get("quarantine_evidence")
                     item["booking_quarantined"]=True
-                    item["quarantine_reason"]=_iso[0][1]
-                    self.log({"action":"booking_quarantined_pending","plan":item.get("plan"),
-                              "inst":item["inst"],"posId":_iso[0][0].get("posId"),
-                              "pending_pos_id":item.get("pos_id"),"round":item.get("round"),
-                              "planned_risk":item.get("planned_risk"),
-                              "history_realized_pnl":float(_iso[0][0].get("realizedPnl") or 0),
-                              "history_cTime":_iso[0][0].get("cTime"),
-                              "history_uTime":_iso[0][0].get("uTime"),
-                              "reason":_iso[0][1],"realized_pnl":None,
-                              "amount_status":"隔离待核:不入账"})
+                    item["quarantine_reason"]=_r_iso
+                    item["quarantine_evidence"]=_ev
+                    item["quarantine_history"]={
+                        k: _h_iso.get(k) for k in (
+                            "instId","posId","realizedPnl","fee","fundingFee",
+                            "cTime","uTime","openAvgPx","closeAvgPx",
+                            "direction","posSide","closeTotalPos","openMaxPos")}
+                    if not item.get("quarantine_since"):
+                        item["quarantine_since"]=now_iso()
+                        item["quarantine_since_ts"]=time.time()
+                    _win = (QUARANTINE_STRONG_WINDOW_S if _ev == "strong"
+                            else QUARANTINE_WEAK_WINDOW_S)
+                    if not item.get("resolution_deadline_ts") or \
+                            (_was_ev != "strong" and _ev == "strong"):
+                        item["resolution_deadline_ts"]=time.time()+_win
+                    item["resolution_state"]=(
+                        "awaiting_manual_confirmed_loss" if _ev == "strong"
+                        and _r_iso == "loss_exceeds_planned_risk_tolerance"
+                        else "awaiting_evidence_or_manual")
+                    register_loser_cooldown(self.st, item["inst"],
+                        item.get("plan"), item.get("side"),
+                        "booking_quarantined", item.get("est_pnl"),
+                        opened_at=item.get("opened_at"))
+                    if not _was or (_was_ev != "strong" and _ev == "strong"):
+                        self.log({"action":"booking_quarantined_pending","plan":item.get("plan"),
+                                  "inst":item["inst"],"posId":_h_iso.get("posId"),
+                                  "pending_pos_id":item.get("pos_id"),"round":item.get("round"),
+                                  "planned_risk":item.get("planned_risk"),
+                                  "evidence":_ev,
+                                  "resolution_state":item["resolution_state"],
+                                  "resolution_deadline_ts":item["resolution_deadline_ts"],
+                                  "history_realized_pnl":float(_h_iso.get("realizedPnl") or 0),
+                                  "history_cTime":_h_iso.get("cTime"),
+                                  "history_uTime":_h_iso.get("uTime"),
+                                  "reason":_r_iso,"realized_pnl":None,
+                                  "amount_status":"隔离待核:不入账,强证据亏损保守权益扣减,待人工批准/驳回或超时归档",
+                                  "detail":"隔离待核不入账,待人工处置"})
                 item["attempts"] = int(item.get("attempts") or 0) + 1
                 # 同币历史行全部已入账且卡100轮以上：这是无posId的重复pending，
                 # 真盈亏已在账上，丢弃防永久积压（不估算、不重复入账）。
@@ -1373,6 +1780,7 @@ class SafeLedger(Ledger):
                               "est_pnl": item.get("est_pnl"),
                               "realized_pnl": None,
                               "amount_status": "待对账"})
+        self.sweep_quarantine_timeouts()
         return booked
 
 class EventBus:
@@ -1885,9 +2293,13 @@ def migrate_m3_near_misbooking(st, recent):
         "fees_before": before_fees, "fees_after": fees.get(plan, 0),
         "equity_realized_after": eq_realized,
         "equity_band_after": m3_equity_band(eq_realized),
-        "pending_requeued": requeued,
+        "pending_requeued": requeued, "m3_kind": "probe",
+        "planned_risk": 1.454,
         "terminal_cleared": terminal_cleared,
         "original_ts": row.get("ts"), "corrected_at": now_iso()}
+    if requeued:  # 真pending est亏损中央登记冷却,待核期间不先过期
+        register_loser_cooldown(st, "NEAR-USDT-SWAP", plan, "short",
+            "hard_cut", -5.8971, opened_at=pend[-1].get("opened_at"))
     st["m3_near_misbooking_corrected"] = info
     st.setdefault("ledger_corrections", []).append(info)
     return info
@@ -1903,6 +2315,45 @@ def annotate_correction_rows(st, rows):
             r["corrected"] = True
             r["correction_id"] = M3_NEAR_CORRECTION_ID
             r["amount_status"] = "已更正:误配M2旧轮次历史,见更正行"
+    return rows
+
+def ledger_correction_action_row(info):
+    """更正行完整字段(空间ingestion字段齐):detail/pnl_kind/reason/
+    round/m3_kind/planned_risk恒带,fee为负=费用回滚(空间不得abs
+    成成本,见DEPLOY空间改点)。"""
+    info = info or {}
+    return {"action": "ledger_correction_misbooking",
+            "ts": info.get("corrected_at") or now_iso(),
+            "plan": info.get("plan") or M3_PLAN,
+            "inst": info.get("inst"), "round": M3_ROUND,
+            "m3_kind": info.get("m3_kind") or "probe",
+            "planned_risk": info.get("planned_risk"),
+            "realized_pnl": info.get("realized_correction"),
+            "pnl_kind": "realized",
+            "reason": "ledger_correction_misbooking",
+            "detail": "账本更正:撤销误配旧轮次历史入账,原行标已更正",
+            "amount_status": "更正入账:撤销误配M2旧历史-7.9251",
+            "fee": info.get("fee_correction"), "fee_source": "real",
+            "fee_correction": info.get("fee_correction"),
+            "fee_counted_elsewhere": True,
+            "posId": info.get("posId"),
+            "correction_id": info.get("correction_id"),
+            "correction_of_ts": info.get("original_ts"),
+            "fee_added_rolled_back": info.get("fee_added_rolled_back"),
+            "equity_realized_after": info.get("equity_realized_after"),
+            "equity_band_after": info.get("equity_band_after")}
+
+def ensure_correction_rows(st, rows):
+    """snapshot recent_actions恒含更正行:recent窗口挤出/重启/ts
+    过滤后按ledger_corrections合成补回,correction_id去重,按ts序。
+    引擎侧保证行在snapshot内;空间白名单放行见DEPLOY。"""
+    rows = list(rows or [])
+    have = {r.get("correction_id") for r in rows
+            if r.get("action") == "ledger_correction_misbooking"}
+    for info in (st or {}).get("ledger_corrections") or []:
+        if info.get("correction_id") not in have:
+            rows.append(ledger_correction_action_row(info))
+    rows.sort(key=lambda r: str(r.get("ts") or ""))
     return rows
 
 class Engine:
@@ -1924,18 +2375,7 @@ class Engine:
         # 更正行/重排pending行进日志与空间明细,原行保留审计。
         _corr = migrate_m3_near_misbooking(self.st, self.recent)
         if _corr:
-            self.log({"action": "ledger_correction_misbooking",
-                      "plan": _corr["plan"], "inst": _corr["inst"],
-                      "realized_pnl": _corr["realized_correction"],
-                      "amount_status": "更正入账:撤销误配M2旧历史-7.9251",
-                      "fee": _corr["fee_correction"], "fee_source": "real",
-                      "fee_counted_elsewhere": True,
-                      "posId": _corr["posId"],
-                      "correction_id": _corr["correction_id"],
-                      "correction_of_ts": _corr["original_ts"],
-                      "fee_added_rolled_back": _corr["fee_added_rolled_back"],
-                      "equity_realized_after": _corr["equity_realized_after"],
-                      "equity_band_after": _corr["equity_band_after"]})
+            self.log(ledger_correction_action_row(_corr))
             if _corr["pending_requeued"]:
                 self.log({"action": "pending_queued",
                           "plan": _corr["plan"], "inst": _corr["inst"],
@@ -1951,6 +2391,7 @@ class Engine:
             except Exception:
                 pass
         self.ledger = SafeLedger(self.st, self.log)
+        ensure_pending_loser_cooldowns(self.st)  # 存量pending est亏补冷却
         for _dq in dedupe_pending_realized(self.st):  # M2-2.17存量BCH类重复pending启动去重
             self.log({"action": "pending_duplicate_deduped_startup",
                       "plan": _dq.get("plan"), "inst": _dq.get("inst"),
@@ -2078,6 +2519,24 @@ class Engine:
                 self.log({"action": "control_resumed", "source": cmd.get("source")})
                 return True
             return False
+        if action in (CONTROL_APPROVE_BOOKING, CONTROL_REJECT_BOOKING):
+            if nonce:
+                self.st["control_consumed_nonce"] = nonce
+            inst = cmd.get("inst")
+            if not inst:
+                self.log({"action": "control_booking_decision_invalid",
+                          "control_action": action, "error": "missing inst"})
+                return False
+            self.st.setdefault("booking_decisions", []).append({
+                "inst": inst, "pos_id": cmd.get("pos_id"),
+                "decision": "approve" if action == CONTROL_APPROVE_BOOKING else "reject",
+                "source": cmd.get("source"), "nonce": nonce,
+                "ts": time.time(), "consumed": False})
+            self.log({"action": "control_booking_decision_received",
+                      "inst": inst, "posId": cmd.get("pos_id"),
+                      "decision": action, "source": cmd.get("source"),
+                      "amount_status": "人工处置已登记:下轮对账执行"})
+            return True
         self.log({"action": "control_action_unknown", "control_action": str(action)[:50]})
         return False
 
@@ -2336,10 +2795,16 @@ class Engine:
         任一命中不得作为更强候选触发平仓腾位,防平掉弱仓却补不开。"""
         if inst in self.st.get("positions",{}):
             return True
+        if not m3_whitelist_ok(inst):
+            return True
         if self._is_blacklisted(inst) or not self._spec_ok(inst):
             return True
         if any(q.get("inst")==inst for q in self.st.get("pending_realized") or []):
             return True
+        if any(q.get("inst")==inst for q in self.st.get("quarantined_bookings") or []):
+            return True  # 隔离归档未处置同币不轮动补开
+        if recent_loser_cooldown(self.st, inst):
+            return True  # 输家冷却强信号不豁免,轮动同挡
         return time.time() < float(self.st.get("cooldown_until",{}).get(inst,0))
 
     def simulated_coins(self):
@@ -2375,9 +2840,17 @@ class Engine:
             return rows
         try:
             _now=time.time()
-            _excl=set(PLANS["nantianmen"]["coins"]) | set(self.st.get("untradable_coins", []))
+            _excl=set(self.st.get("untradable_coins", [])) - M3_WHITELIST_SET
             _excl|={c for c,u in (self.st.get("spec_bad_until") or {}).items() if float(u or 0)>_now}
             _excl|={c for c,u in (self.st.get("deviation_blacklist_until") or {}).items() if float(u or 0)>_now}
+            # M3-3.3输家冷却/pending/隔离归档币不进scan_top/机会池
+            # (NEAR隔离待核仍scan首位=可立即重开误读根源)
+            _excl|={i.split("-")[0] for i in (self.st.get("hard_cut_history") or {})
+                    if recent_loser_cooldown(self.st, i, _now)}
+            _excl|={q["inst"].split("-")[0] for q in
+                    (self.st.get("pending_realized") or [])
+                    + (self.st.get("quarantined_bookings") or [])
+                    if q.get("inst")}
             rows = rank_universe(self.tickers(), _excl)
             sim = self.simulated_coins()
             if sim:
@@ -2725,17 +3198,48 @@ class Engine:
                     continue
                 _item={**meta,"round":meta.get("round") or self.st.get("round"),
                        "price":meta.get("price")}
-                if _booking_isolation_reason(h, _item, self.st):
+                _iso_r = _booking_isolation_reason(h, _item, self.st)
+                if _iso_r:
                     if not meta.get("booking_quarantined"):
                         meta["booking_quarantined"]=True
                         self.log({"action":"booking_quarantined_missing","plan":meta.get("plan"),
                                   "inst":inst,"posId":h.get("posId"),
                                   "pending_pos_id":meta.get("pos_id"),
                                   "planned_risk":meta.get("planned_risk"),
+                                  "evidence":_quarantine_evidence(h,_item),
                                   "history_realized_pnl":float(h.get("realizedPnl") or 0),
                                   "history_cTime":h.get("cTime"),"history_uTime":h.get("uTime"),
-                                  "reason":_booking_isolation_reason(h,_item,self.st),
+                                  "reason":_iso_r,
                                   "realized_pnl":None,"amount_status":"隔离待核:不入账"})
+                    # 强证据全平+超帽:仓已证实关闭,转pending隔离终局
+                    # 流程(人工/超时归档),不无限占跟踪槽位
+                    if _iso_r == "loss_exceeds_planned_risk_tolerance" \
+                            and _quarantine_evidence(h, _item) == "strong":
+                        self.ledger.queue(inst, meta,
+                            est_pnl=float(h.get("realizedPnl") or 0),
+                            reason="missing_history_quarantined",
+                            close_sz=meta.get("sz"))
+                        for _q in self.st.get("pending_realized") or []:
+                            if _q.get("inst") == inst and not _q.get("partial"):
+                                _q["booking_quarantined"]=True
+                                _q["quarantine_reason"]=_iso_r
+                                _q["quarantine_evidence"]="strong"
+                                _q["quarantine_history"]={
+                                    k: h.get(k) for k in (
+                                        "instId","posId","realizedPnl","fee",
+                                        "fundingFee","cTime","uTime",
+                                        "openAvgPx","closeAvgPx","direction",
+                                        "posSide","closeTotalPos","openMaxPos")}
+                                _q["quarantine_since"]=now_iso()
+                                _q["quarantine_since_ts"]=time.time()
+                                _q["resolution_deadline_ts"]=(
+                                    time.time()+QUARANTINE_STRONG_WINDOW_S)
+                                _q["resolution_state"]="awaiting_manual_confirmed_loss"
+                        register_loser_cooldown(self.st, inst, meta.get("plan"),
+                            meta.get("side"), "booking_quarantined",
+                            float(h.get("realizedPnl") or 0),
+                            opened_at=meta.get("opened_at"))
+                        self.drop_tracking(inst)
                     continue
                 rows.append(h)
             if not rows:
@@ -3031,6 +3535,81 @@ class Engine:
             meta["protection_failed"] = True
             return False
 
+    def _verify_protection_after_open(self, inst, meta):
+        """开仓后核pending algo保护单真实存在:attach下单受理不等于
+        保护单成立。查不到先补挂standalone,补挂失败返回False由
+        调用方立即abort平仓,绝不裸仓持有。查询异常不误杀(补挂
+        路径会先撤旧再挂,失败才abort)。"""
+        try:
+            for _try in range(2):
+                algos = []
+                for ot in ("oco", "conditional"):
+                    algos += self.client.request(
+                        "GET",
+                        f"/api/v5/trade/orders-algo-pending?ordType={ot}&instId={inst}",
+                        private=True) or []
+                if any(a.get("algoId") for a in algos):
+                    meta["protection_verified"] = True
+                    return True
+                if _try == 0:
+                    time.sleep(0.3)  # attach algo可见延迟容忍
+        except Exception as e:
+            self.log({"action": "protection_verify_query_failed",
+                      "inst": inst, "error": str(e)[:120]})
+        self.log({"action": "protection_missing_after_open_rehang",
+                  "inst": inst, "plan": meta.get("plan")})
+        ok = self.place_algo_protection(inst, meta)
+        meta["protection_verified"] = bool(ok)
+        return bool(ok)
+
+    def _abort_no_protection(self, plan_name, inst, meta, side, leverage,
+                             sig, tp, sl, order_ts):
+        """保护单失败立即abort:记open行+费,平仓进中央入账闸
+        (close_position恒排pending),平不掉保留跟踪隔离强平,
+        51169排pending待对账。恒返回False(开仓失败)。"""
+        if inst not in self.st.get("positions", {}):
+            self.st["positions"][inst] = meta
+        self._record_open(plan_name, inst)
+        self._log_open_fee(plan_name, inst, side, meta, leverage, sig,
+                           tp, sl, order_ts)
+        register_loser_cooldown(self.st, inst, plan_name, side,
+            "no_protection_abort", opened_at=meta.get("opened_at"))
+        try:
+            _close_fee, _close_src, _crej, _cts = self.close_position(
+                inst, meta, "no_protection_abort")
+        except Exception as _ae:
+            self.st["cooldown_until"][inst] = max(
+                float(self.st["cooldown_until"].get(inst, 0)),
+                time.time() + 1800)
+            if "51169" in str(_ae):
+                self.ledger.queue(inst, meta, est_pnl=None,
+                    reason="no_protection_abort",
+                    close_sz=float(meta.get("sz") or 0) or None)
+                self.drop_tracking(inst)
+                self.log({"action": "open_aborted_no_protection",
+                          "plan": plan_name, "inst": inst, "side": side,
+                          "cooldown_s": 1800, "realized_pnl": None,
+                          "amount_status": "待对账",
+                          "close_evidence": "51169_no_position"})
+            else:
+                meta["quarantine"] = True
+                meta["quarantine_close_retry_ts"] = 0
+                self.log({"action": "open_abort_close_failed",
+                          "plan": plan_name, "inst": inst, "side": side,
+                          "cooldown_s": 1800, "error": str(_ae)[:150],
+                          "amount_status": "待对账:隔离强平重试"})
+            return False
+        self.drop_tracking(inst)
+        self.st["cooldown_until"][inst] = max(
+            float(self.st["cooldown_until"].get(inst, 0)),
+            time.time() + 1800)
+        self.log({"action": "open_aborted_no_protection",
+                  "plan": plan_name, "inst": inst, "side": side,
+                  "cooldown_s": 1800, "fee": _close_fee,
+                  "fee_source": _close_src, "fee_counted_elsewhere": True,
+                  "realized_pnl": None, "amount_status": "待对账"})
+        return False
+
     def open_position(self, plan_name, sig, margin, leverage):
         inst, side = sig["inst"], sig["side"]
         if self._stop_active():  # 停机/一键/M3终局终闸,任何路径不得开仓
@@ -3065,11 +3644,29 @@ class Engine:
             self.log({"action": "open_skip_m3_trend", "plan": plan_name,
                       "inst": inst, "why": _trend_why})
             return False
+        if not m3_whitelist_ok(inst):  # 白名单终闸:探针/豁免/轮动直达全挡
+            self.log({"action": "open_skip_not_whitelisted_m3",
+                      "plan": plan_name, "inst": inst})
+            return False
         if self._is_blacklisted(inst):  # M2-2.6下单入口终闸,任何路径不得绕过拉黑
             self.log({"action": "open_skip_blacklisted", "plan": plan_name, "inst": inst})
             return False
         if not self._spec_ok(inst, plan_name):  # M2-2.13下单入口规格终闸
             self.log({"action": "open_skip_spec_bad", "plan": plan_name, "inst": inst})
+            return False
+        # M3-3.3下单入口终闸:pending/隔离归档/输家冷却全路径挡,
+        # 强信号不豁免(旧版只靠候选循环,轮动/直达路径可绕)
+        if any(q.get("inst") == inst for q in
+               (self.st.get("pending_realized") or [])
+               + (self.st.get("quarantined_bookings") or [])):
+            self.log({"action": "open_skip_pending_unreconciled",
+                      "plan": plan_name, "inst": inst})
+            return False
+        if recent_loser_cooldown(self.st, inst) or \
+                time.time() < float((self.st.get("cooldown_until") or {}).get(inst, 0)):
+            self.log({"action": "open_skip_loser_cooldown",
+                      "plan": plan_name, "inst": inst,
+                      "cooldown_until_ts": (self.st.get("cooldown_until") or {}).get(inst)})
             return False
         _order_ts = int(time.time() * 1000)
         # 开仓前单币实际持仓复查 fail-closed（防叠仓）
@@ -3127,6 +3724,19 @@ class Engine:
                                          spec["lotSz"], _cap_pre)
         if sz > 0:
             margin = sz * price * ct / leverage  # 截断后保证金口径同步
+        # M3-3.3压力名义小而保证金<下限5:降杠杆抬保证金,绝不顶
+        # 名义凑保证金(NEAR压力名义约53,20x保证金2.65->10x约5.3)
+        _min_mgn0 = 5
+        if sz > 0 and margin < _min_mgn0:
+            _lev_fit = max(1, int(sz * price * ct / _min_mgn0))
+            if _lev_fit < leverage:
+                leverage = self.set_leverage_ladder(inst, _lev_fit, side)
+                margin = sz * price * ct / leverage
+                self.log({"action": "open_leverage_reduced_for_margin_floor",
+                          "plan": plan_name, "inst": inst,
+                          "leverage": leverage,
+                          "notional": round(sz * price * ct, 2),
+                          "margin_est": round(margin, 4)})
         if _capped_pre:
             self.log({"action": "open_notional_capped_pre_trade",
                       "plan": plan_name, "inst": inst, "sz": sz,
@@ -3154,6 +3764,10 @@ class Engine:
                 "m3_kind": _m3["kind"], "m3_sl_pct": sl_pct,
                 "atr_pct": float(sig.get("atr_pct") or 0),
                 "risk_budget": _m3["risk_budget"],
+                "m3_stress_rate": _m3.get("stress_rate"),
+                "stress_move_pct": _m3.get("stress_move_pct"),
+                "stress_risk": round(sz * price * ct
+                                      * float(_m3.get("stress_rate") or 0), 4),
                 "planned_risk": round(sz * price * ct
                                       * (sl_pct + 2 * TAKER_FEE_RATE), 4),
                 "intended_notional": round(sz * price * ct, 2)}
@@ -3196,6 +3810,8 @@ class Engine:
                 meta["margin_est"] = round(meta["notional"] / leverage, 2)
                 meta["planned_risk"] = round(
                     meta["notional"] * (sl_pct + 2 * TAKER_FEE_RATE), 4)
+                meta["stress_risk"] = round(
+                    meta["notional"] * float(_m3.get("stress_rate") or 0), 4)
                 # 51004缩量后必须复查保证金下限：INJ上限仅约4张、缩完只剩0.06粉尘仓，
                 # 此前未复查导致粉尘仓反复开/清、污染开仓计数。低于下限直接放弃并冷却30分钟。
                 if meta["margin_est"] < min_margin:
@@ -3220,7 +3836,7 @@ class Engine:
                 except OkxError:
                     self._place_order(self.order_body(inst, side, sz, plan_name=plan_name))
                     self.st["positions"][inst] = meta
-                    if not self.place_algo_protection(inst, meta):
+                    if not self._verify_protection_after_open(inst, meta):
                         # M2-2.27 abort恒先记open行+开仓费(NEAR无open行
                         # 致开仓费/方向/score/tp/sl全无记录),真实费预记
                         # fee_pre_counted,pending入账只补差额防双记
@@ -3278,6 +3894,10 @@ class Engine:
             else:
                 raise
         self.st["positions"][inst] = meta
+        if not self._verify_protection_after_open(inst, meta):
+            return self._abort_no_protection(
+                plan_name, inst, meta, side, leverage, sig, tp, sl,
+                _order_ts)
         self._record_open(plan_name, inst)
         self._log_open_fee(plan_name, inst, side, meta, leverage, sig,
                            tp, sl, _order_ts)
@@ -3296,7 +3916,14 @@ class Engine:
                 "ct_val": meta.get("ct_val"), "entry_price": meta.get("price"),
                 "leverage_tier_why": sig.get("leverage_tier_why"), "tp": tp, "sl": sl,
                 "score": round(float(sig.get("score") or 0), 5), "mtf": sig.get("mtf"),
-                "gate_why": sig.get("gate_why"), "fee": _fee, "fee_source": _src}
+                "gate_why": sig.get("gate_why"), "fee": _fee, "fee_source": _src,
+                "m3_kind": meta.get("m3_kind"),
+                "planned_risk": meta.get("planned_risk"),
+                "stress_risk": meta.get("stress_risk"),
+                "stress_move_pct": meta.get("stress_move_pct"),
+                "detail": (f"{'探针仓' if meta.get('m3_kind')=='probe' else '核心仓'}"
+                           f" 计划风险 {meta.get('planned_risk')} USDT"
+                           f" 压力风险 {meta.get('stress_risk')} USDT")}
         if sig.get("cooldown_exempt"): _row["cooldown_exempt"] = True
         if sig.get("coin_4h_cap_exempt"): _row["coin_4h_cap_exempt"] = True
         if _rej:
@@ -3877,7 +4504,7 @@ class Engine:
                                   and m3_fee_gate_ok(self.st)
                                   and not m3_deadline_passed()
                                   and not self._stop_active())
-            if (_m3_add_ok
+            if (_m3_add_ok and m3_whitelist_ok(inst)  # 存量非白名单禁加仓,管理/平仓不受挡
                     and _guard_mode in ("normal", "caution")  # 近失败线禁加仓
                     and not self._is_blacklisted(inst) and self._spec_ok(inst, meta["plan"])  # M2-2.13加仓同过规格闸
                     and margin >= 5 and upl > margin * 0.10 and mode == "strong"
@@ -3917,6 +4544,14 @@ class Engine:
                                 meta["notional"] * (
                                     float(meta.get("m3_sl_pct") or 0.0035)
                                     + 2 * TAKER_FEE_RATE), 4)
+                            # DOGE类超帽同类:加仓后stress同步,总风险不低估
+                            _sr = float(meta.get("m3_stress_rate") or 0) or \
+                                m3_stress_terms(
+                                    {"atr_pct": meta.get("atr_pct")},
+                                    meta.get("m3_kind") or "core").get("stress_rate") or 0
+                            meta["m3_stress_rate"] = _sr
+                            meta["stress_risk"] = round(
+                                meta["notional"] * _sr, 4)
                         self.st["add_done"][inst] = True
                         # XRP strong_add fee/plan null:加仓费按增量名义
                         # 数量级校验,归属随仓位plan冻结
@@ -4157,6 +4792,9 @@ class Engine:
         if meta.get("planned_risk") is not None:
             meta["planned_risk"] = round(
                 float(meta["planned_risk"]) * _ratio, 4)
+        if meta.get("stress_risk") is not None:
+            meta["stress_risk"] = round(
+                float(meta["stress_risk"]) * _ratio, 4)
         meta["notional"] = round(float(meta.get("notional") or 0) * _ratio, 2)
         meta["margin_est"] = round(float(meta.get("margin_est") or 0) * _ratio, 2)
         meta["last_pocket_ts"] = time.time()
@@ -4242,17 +4880,9 @@ class Engine:
         return False
 
     def register_hard_cut(self, inst, meta):
-        plan = PLANS[meta["plan"]]
-        rec = self.st["hard_cut_history"].get(inst, {})
-        now = time.time()
-        streak = int(rec.get("streak", 0)) + 1 if now - float(rec.get("last_ts", 0)) <= 4 * 3600 else 1
-        # M2亏损币不反复重投:硬砍后同币冷却北30m/南10m(两方向),连砍>=2拉黑4h
-        # until写全量冷却+记录plan,重启迁移才能完整重建(旧南until仅120s)
-        _cd = 14400 if streak>=2 else (1800 if meta["plan"]=="beitianmen" else 600)
-        self.st["hard_cut_history"][inst] = {
-            "streak": streak, "last_ts": now, "side": meta["side"],
-            "plan": meta["plan"], "until": now + _cd}
-        self.st["cooldown_until"][inst] = max(float(self.st["cooldown_until"].get(inst,0)), now+_cd)
+        # 中央登记:queue已登记同opened_at时不重复计streak
+        register_loser_cooldown(self.st, inst, meta.get("plan"),
+            meta.get("side"), "hard_cut", opened_at=meta.get("opened_at"))
 
     def register_rotate_cooldown(self, inst, meta, reason="weak_rotate", pnl=None):
         until = _register_rotate_cooldown(
@@ -4276,7 +4906,10 @@ class Engine:
             if inst in live_by:
                 live_upl += float(live_by[inst].get("upl") or 0)
             # 接口漏报仓：浮盈待核实，不推算、不计入权益
-        eq_live = realized_eq + live_upl
+        # M3-3.3强证据隔离未入账亏损保守扣减live权益(梯度/停开/
+        # 终局派生),realized_eq仍为已入账口径不改账
+        _q_loss = pending_conservative_loss(self.st, plan_name)[0]
+        eq_live = realized_eq + live_upl - _q_loss
         return realized_eq, eq_live, eq_live
 
     def _south_opportunity_rotate(self, live_by, opp_coins):
@@ -4309,8 +4942,8 @@ class Engine:
             return
         best = None; best_terms = None
         for coin in opp_coins:
-            if coin in M3_CORE_COINS or coin in M3_BANNED_COINS:
-                continue  # 机会轮动仅探针币,核心走正常槽
+            if coin in M3_CORE_COINS or coin not in M3_WHITELIST_SET:
+                continue  # 机会轮动仅白名单探针币(BCH/DOT/TRX),核心走正常槽
             inst = coin + "-USDT-SWAP"
             if inst in self.st["positions"] or self._rotate_candidate_blocked(inst):
                 continue
@@ -4535,8 +5168,11 @@ class Engine:
             if time.time() < float((self.st.get("margin_skip_until") or {}).get(_inst, 0)):
                 continue
             if any(q.get("inst") == _inst
-                   for q in self.st.get("pending_realized") or []):
+                   for q in (self.st.get("pending_realized") or [])
+                   + (self.st.get("quarantined_bookings") or [])):
                 continue
+            if recent_loser_cooldown(self.st, _inst):
+                continue  # 输家冷却不取信号不豁免
             if time.time() - self.st["last_open_ts"].get(
                     plan_name + ":" + _inst, 0) < (
                     300 if plan_name == "beitianmen" else 120):
@@ -4548,6 +5184,8 @@ class Engine:
         # 遍历固定池等于动态扫盘从未生效。
         for coin in plan_coins:
             inst = coin + "-USDT-SWAP"
+            if coin not in M3_WHITELIST_SET:
+                _rej[coin]="not_whitelisted_m3"; continue
             if inst in self.st["positions"]:
                 _rej[coin]="held"; continue
             if self._is_blacklisted(inst):
@@ -4557,8 +5195,12 @@ class Engine:
             if time.time() < float((self.st.get("margin_skip_until") or {}).get(inst, 0)):
                 _rej[coin]="margin_too_small_suppressed"; continue  # M2-2.14小保证金抑制期
             _in_cd = time.time() < self.st["cooldown_until"].get(inst, 0)
-            if any(q.get("inst") == inst for q in self.st.get("pending_realized") or []):
+            if any(q.get("inst") == inst for q in
+                   (self.st.get("pending_realized") or [])
+                   + (self.st.get("quarantined_bookings") or [])):
                 _rej[coin]="pending_unreconciled"; continue  # M2-2.1:同币pending未对账禁止重开(防44秒重开)
+            if recent_loser_cooldown(self.st, inst):
+                _rej[coin]="loser_cooldown_no_exempt"; continue  # 强信号不豁免
             last_open = self.st["last_open_ts"].get(plan_name + ":" + inst, 0)
             if time.time() - last_open < (300 if plan_name=="beitianmen" else 120):
                 _rej[coin]="reopen_interval"; continue
@@ -4881,6 +5523,14 @@ class Engine:
                     self.log({"action": "open_margin_bumped_to_floor", "plan": plan_name,
                               "inst": sig["inst"], "margin": margin,
                               "min_margin": min_margin})
+                elif _mf_act == "skip" and _m3["max_notional"] >= min_margin * 3:
+                    # 压力名义够降杠杆凑保证金下限:按压力名义/lev
+                    # 定保证金,open_position降杠杆,不顶名义不抑制
+                    margin = _m3["max_notional"] / lev
+                    self.log({"action": "open_margin_stress_leverage_fit",
+                              "plan": plan_name, "inst": sig["inst"],
+                              "margin": round(margin, 4), "leverage": lev,
+                              "max_notional": _m3["max_notional"]})
                 elif _mf_act == "skip":
                     # M2-2.14远线小保证金抑制5分钟,同币同额不再每周期重试
                     self.st.setdefault("margin_skip_until", {})[sig["inst"]] = time.time() + 300
@@ -5044,6 +5694,13 @@ class Engine:
                 "deadline": M3_DEADLINE_ISO,
                 "equity_realized": 0.0 if _disabled else round(eq_real, 4),
                 "equity_live": 0.0 if _disabled else round(eq_live, 4),
+                "equity_live_conservative": 0.0 if _disabled else round(eq_live, 4),
+                "pending_est_loss_conservative": 0.0 if _disabled else
+                    pending_conservative_loss(self.st, plan_name)[0],
+                "pending_est_loss_by_inst": {} if _disabled else
+                    pending_conservative_loss(self.st, plan_name)[1],
+                "equity_band_basis": "realized+live_upl-pending_est_loss_conservative",
+                "whitelist": list(M3_WHITELIST),
                 "equity_est": None,
                 "realized_cum": 0.0 if _disabled else
                     self.st["realized"].get(plan_name, 0),
@@ -5081,13 +5738,27 @@ class Engine:
                                    "partial": bool(q.get("partial")),
                                    "close_sz": q.get("close_sz"),
                                    "est_pnl": q.get("est_pnl"),
+                                   "planned_risk": q.get("planned_risk"),
+                                   "booking_quarantined": bool(q.get("booking_quarantined")),
+                                   "quarantine_reason": q.get("quarantine_reason"),
+                                   "quarantine_evidence": q.get("quarantine_evidence"),
+                                   "resolution_state": q.get("resolution_state"),
+                                   "resolution_deadline_ts": q.get("resolution_deadline_ts"),
+                                   "history_realized_pnl": (q.get("quarantine_history") or {}).get("realizedPnl"),
                                    "realized_pnl": None,
-                                   "amount_status": "待对账",
+                                   "amount_status": ("隔离待核:未入账,待人工批准/驳回或超时归档"
+                                       if q.get("booking_quarantined") else "待对账"),
                                    "queued_at": q.get("queued_at"),
                                    "opened_at": q.get("opened_at"),
                                    "attempts": q.get("attempts", 0),
                                    "held": bool(q.get("held_alerted"))}
                                   for q in self.st["pending_realized"][:30]],
+                "quarantined_bookings": quarantined_unbooked(self.st)[0],
+                "quarantined_loss_conservative": quarantined_unbooked(self.st)[1],
+                "pending_est_loss_conservative": pending_conservative_loss(self.st)[0],
+                "pending_est_loss_by_inst": pending_conservative_loss(self.st)[1],
+                "loser_cooldowns": loser_cooldown_summary(self.st),
+                "whitelist": list(M3_WHITELIST),
                 "paused_open": bool(self._stop_active()
                                     or self._m3_reset_pending_block()
                                     or getattr(self, "paused_open", False)),
@@ -5109,8 +5780,9 @@ class Engine:
                 "scan_top": self._scan_cache[1][:8],
                 "errors": self.errors[-10:],
                 "ledger_corrections": self.st.get("ledger_corrections", []),
-                "recent_actions": annotate_correction_rows(self.st, [
-                    self._ensure_trade_row(dict(r)) for r in _recent_m3])}
+                "recent_actions": annotate_correction_rows(self.st,
+                    ensure_correction_rows(self.st, [
+                        self._ensure_trade_row(dict(r)) for r in _recent_m3]))}
         atomic_write_json(self.snapshot_path, snap)
         return snap
 
@@ -5211,6 +5883,11 @@ class Engine:
                     except Exception as e:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
                 self._stage("reconcile_missing", self.reconcile_missing, live_by)
+                self._stage("quarantine_sweep",
+                            self.ledger.sweep_quarantine_timeouts)
+                self._stage("quarantine_decisions",
+                            self.ledger.resolve_quarantine_decisions)
+                ensure_pending_loser_cooldowns(self.st)
                 self._check_m3_terminal(live_by)
                 if self._stop_active():
                     # M2-2.29/2.30停机:只撤保护全平+pending入账(上方history),

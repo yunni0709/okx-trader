@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.8"
+ENGINE_VERSION = "M3A-1.9"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -1352,7 +1352,7 @@ def m3_sizing(coin, sig, positions, equity=None):
 
 def m3_add_terms(meta, current_notional, add_notional, positions,
                  equity=None):
-    """加仓后整仓风险仍<=单笔帽且总风险<=30U;220/160/费用闸由
+    """加仓后整仓风险仍<=单笔帽且总风险<=60U;220/160/费用闸由
     调用方禁加。返回(ok,max_add_notional,whole_risk_after)。"""
     meta = meta or {}
     _coin = str(meta.get("_inst") or meta.get("inst") or "").split("-")[0]
@@ -1365,8 +1365,10 @@ def m3_add_terms(meta, current_notional, add_notional, positions,
             "stress_rate") or (sl + 2 * TAKER_FEE_RATE)
     cap = m3_risk_budget(kind, equity)
     others = m3_total_risk(positions, exclude_inst=meta.get("_inst"))
-    # others含本仓旧风险时以整仓新风险替换:总帽房间=6-他人风险
-    room_total = M3_TOTAL_RISK - max(0.0, others - m3_position_risk(meta))
+    # M3A-1.9根源:exclude_inst已剔本仓,旧版再减本仓风险双减,
+    # 他人45+本仓24时房间误算39(应15),14:44总风险68.96>60。
+    # 总帽房间恒=总帽-他人压力风险,整仓新风险不得越房间。
+    room_total = M3_TOTAL_RISK - others
     whole_cap_notional = min(cap, room_total) / rate if rate else 0.0
     max_add = max(0.0, whole_cap_notional - float(current_notional or 0))
     whole_after = (float(current_notional or 0)
@@ -1464,6 +1466,23 @@ def close_retry_backoff_s(attempt):
     """M3A-1.6强平失败退避上限60s:裸仓暴露优先于防刷单,
     旧900s退避把DOT裸仓拖15分钟。恒60s重试。"""
     return 60
+
+def pocket_close_backoff_s(attempt):
+    """M3A-1.9落袋零成交退避:60/120/240封顶300s。DOT 14:42
+    pocket_quarter 12秒连发8次canceled零成交无退避无终局。"""
+    return min(60 * (2 ** max(0, int(attempt or 1) - 1)), 300)
+
+POCKET_UNFILLED_TERMINAL_ATTEMPTS = 3
+
+def ioc_close_px(mark_px, side, tick):
+    """部分平仓备用通道IOC限价:穿盘口0.3%保成交,按tick取整。
+    平多卖出价低于mark、平空买入价高于mark。"""
+    mark=float(mark_px or 0); tick=float(tick or 0)
+    if mark<=0: return 0.0
+    px=mark*(0.997 if side=="long" else 1.003)
+    if tick>0:
+        px=round(px/tick)*tick
+    return round(px,10)
 
 def algo_pending_total_sz(rows):
     """pending algo占用张数合计(reduce-only额度占用量)。"""
@@ -3842,7 +3861,9 @@ class Engine:
             # M3A-1.8挂单受理!=保护成立:核pending真存在才True,
             # DOT protection_replaced ok但交易所无单=假ok根源。
             if self._algo_pending_exists(inst):
-                meta["protection_verified"]=True
+                meta.update(protection_verified=True,naked=False,
+                            protection_failed=False,
+                            protection_checked_ts=time.time())
                 return True
             self.log({"action":"algo_protection_not_in_pending","inst":inst})
             meta["protection_verified"]=False
@@ -3871,13 +3892,18 @@ class Engine:
                     self._place_algo(body)
                     if not self._algo_pending_exists(inst):
                         raise OkxError("algo_not_pending","retry algo not in pending",None)
-                    meta["protection_verified"]=True
+                    meta.update(protection_verified=True,naked=False,
+                                protection_failed=False,
+                                protection_checked_ts=time.time())
                     self.log({"action": "algo_protection_retry_ok", "inst": inst})
                     return True
             except Exception:
                 pass
             self.log({"action": "algo_protection_failed", "inst": inst, "error": str(e)[:150]})
-            meta["protection_failed"] = True
+            # M3A-1.9保护核实中央口径:挂单失败恒naked+未核实,
+            # 全调用方(加仓/落袋/保本/收紧)不得再报naked=false。
+            meta.update(protection_failed=True,protection_verified=False,
+                        naked=True)
             return False
 
     def _verify_protection_after_open(self, inst, meta):
@@ -4151,9 +4177,9 @@ class Engine:
         # 名义价值校验:实际名义须≈保证金x杠杆,偏离>25%或超单仓上限1.05倍拒单
         _cap = min(notional_cap_for(plan_name, inst.split("-")[0]),
                    _m3["max_notional"])
-        if (meta["planned_risk"] > _m3["risk_budget"] + 1e-6
+        if (meta["stress_risk"] > _m3["risk_budget"] + 1e-6
                 or m3_total_risk(self.st.get("positions") or {})
-                + meta["planned_risk"] > M3_TOTAL_RISK + 1e-6
+                + meta["stress_risk"] > M3_TOTAL_RISK + 1e-6
                 or abs(meta["notional"]-margin*leverage) > margin*leverage*0.25
                 or meta["margin_est"] > plan["max_margin"]*1.05
                 or meta["notional"] > _cap * 1.02):  # M2-2.14开仓入口名义帽硬闸
@@ -4437,6 +4463,38 @@ class Engine:
             if _try < 2:
                 time.sleep(0.4)
         if (_remain is None or _remain > _expect + max(1e-8, _live_sz * 0.0001)) \
+                and sz < _live_sz - max(1e-8,_live_sz*0.0001):
+            # M3A-1.9部分平(落袋/trim)市价单canceled零成交备用通道:
+            # IOC限价穿盘口0.3%再核余量;close-position只平全仓,
+            # 部分平恒不得冒用。DOT pocket 270张连撤8次即此根源类。
+            try:
+                _mark=self.mark_px(inst)
+                _tick=float(self.instrument(inst).get("tickSz") or 0)
+                _px=ioc_close_px(_mark,meta["side"],_tick)
+                if _px>0:
+                    _ibody=self.order_body(inst,meta["side"],sz,
+                                           reduce_only=True,
+                                           plan_name=meta["plan"])
+                    _ibody.update(ordType="ioc",px=fmt(_px,_tick) if _tick else str(_px))
+                    _iresp=self._place_order(_ibody)
+                    _ord_id=(_iresp[0] or {}).get("ordId") or _ord_id
+                    for _try2 in range(3):
+                        _after2=self.client.positions(inst)
+                        _remain=abs(float(_after2[0].get("pos") or 0)) if _after2 else 0.0
+                        if _remain <= _expect + max(1e-8,_live_sz*0.0001):
+                            break
+                        if _try2<2:
+                            time.sleep(0.4)
+                    self.log({"action":"close_partial_ioc_fallback",
+                              "inst":inst,"plan":meta["plan"],
+                              "reason":reason,"sz":sz,"px":_px,
+                              "live_before":_live_sz,"live_after":_remain,
+                              "filled":bool(_remain <= _expect + max(1e-8,_live_sz*0.0001))})
+            except Exception as _e2:
+                self.log({"action":"close_partial_ioc_fallback_failed",
+                          "inst":inst,"reason":reason,
+                          "error":str(_e2)[:150]})
+        if (_remain is None or _remain > _expect + max(1e-8, _live_sz * 0.0001)) \
                 and sz >= _live_sz - max(1e-8,_live_sz*0.0001):
             # M3A-1.8市价平仓单canceled零成交(DOT强平10次)恒走
             # close-position备用通道再核余量,不原样重试被撤单。
@@ -4474,6 +4532,24 @@ class Engine:
                       "pos_side": _body.get("posSide"),
                       "reduce_only": _body.get("reduceOnly"),
                       "td_mode": _body.get("tdMode")})
+            # M3A-1.9零成交终局前恒重挂余仓保护:平仓前已撤algo,
+            # 旧版raise后余仓裸奔且protection_verified陈旧为True,
+            # 后续落袋重试algo=0。重挂失败恒naked+隔离暂停开仓。
+            if _remain and _remain>0 and meta.get("tp") and meta.get("sl"):
+                _saved_sz2=meta.get("sz"); meta["sz"]=_remain
+                try:
+                    _reok2=self.place_algo_protection(inst,meta)
+                finally:
+                    meta["sz"]=_saved_sz2
+                self.log({"action":"protection_replaced_after_close_unfilled",
+                          "inst":inst,"plan":meta["plan"],"reason":reason,
+                          "remaining_sz":_remain,"ok":bool(_reok2)})
+                if not _reok2 and not meta.get("quarantine"):
+                    meta.update(quarantine=True,naked=True,
+                        protection_failed=True,
+                        quarantine_reason="protection_rehang_failed_after_close_unfilled",
+                        quarantine_since=meta.get("quarantine_since") or now_iso(),
+                        quarantine_close_retry_ts=time.time()+60)
             raise OkxError("close_unfilled",
                            f"live {_remain} > expected {_expect} "
                            f"ordId={_ord_id} state={_ostate.get('state')} "
@@ -4637,6 +4713,40 @@ class Engine:
                 self.drop_tracking(inst); live_by.pop(inst, None); continue
             if _held_pend or meta.get("quarantine"):
                 continue  # 重试未到期:隔离仓不落袋/加仓/轮动,只等强制平仓
+            # M3A-1.9保护单周期核实(60s):protection_verified=True
+            # 必须以交易所algo pending真存在为准。DOT加仓后ok=true
+            # 而落袋时algo=0矛盾,旧版从不复核。查不到恒重挂核实,
+            # 重挂失败恒隔离裸仓暂停开仓,不带病加仓/落袋。
+            if meta.get("protection_verified") and meta.get("tp") \
+                    and meta.get("sl") and time.time()-float(
+                        meta.get("protection_checked_ts") or 0)>=60:
+                try:
+                    _algos_v=[]
+                    for _ot in ("oco","conditional","trigger"):
+                        _algos_v+=self.client.request(
+                            "GET",
+                            f"/api/v5/trade/orders-algo-pending?ordType={_ot}&instId={inst}",
+                            private=True) or []
+                    _algo_v=sum(1 for a in _algos_v if a.get("algoId"))
+                except Exception:
+                    _algo_v=-1  # 查询失败不误杀,下轮再核
+                if _algo_v>0:
+                    meta["protection_checked_ts"]=time.time()
+                elif _algo_v==0:
+                    meta.update(protection_verified=False,naked=True)
+                    self.log({"action":"protection_missing_detected",
+                              "inst":inst,"plan":meta.get("plan"),
+                              "algo_count":0})
+                    if self.place_algo_protection(inst,meta):
+                        self.log({"action":"protection_missing_rehung_verified",
+                                  "inst":inst,"plan":meta.get("plan")})
+                    else:
+                        meta.update(quarantine=True,naked=True,
+                            protection_failed=True,
+                            quarantine_reason="protection_missing_rehang_failed",
+                            quarantine_since=meta.get("quarantine_since") or now_iso(),
+                            quarantine_close_retry_ts=time.time()+60)
+                        continue
             _notional=float(p.get("notionalUsd") or 0); _exp=float(meta.get("notional") or 0)
             # M2-2.2偏离熔断双向:张数与意图偏离>20%即平+拉黑(BCH实际保证金仅意图15%
             # 未熔断,旧版只查向上>1.2倍)。张数不受价格波动影响,部分落袋已同步缩放meta。
@@ -4983,11 +5093,52 @@ class Engine:
                     add_sz = min(add_sz, quantize_sz(
                         _m3_add_max_notional / (price * ct)
                         if price and ct else 0, spec["lotSz"]))
+                if meta["plan"] == M3_PLAN and add_sz > 0:
+                    # M3A-1.9加仓终闸全路径:按实际张数名义复核单笔+
+                    # 总压力风险帽,量化/价格漂移越帽恒缩一档再核,
+                    # 缩至0恒不下单(util/strong/轮动后加仓同口径)。
+                    _lot_f=float(spec["lotSz"])
+                    while add_sz>0 and add_sz*price*ct > _m3_add_max_notional+1e-6:
+                        add_sz=round(add_sz-_lot_f,8)
+                    if add_sz<=0:
+                        self.log({"action":"add_skip_total_risk_cap",
+                                  "inst":inst,"plan":meta["plan"],
+                                  "max_add_notional":_m3_add_max_notional,
+                                  "total_risk":m3_total_risk(
+                                      self.st.get("positions") or {}),
+                                  "total_risk_cap":M3_TOTAL_RISK})
                 if add_sz >= float(spec.get("minSz") or 0) and add_sz > 0:
                     try:
                         _add_ts = int(time.time() * 1000)
                         self._place_order(self.order_body(inst, meta["side"], add_sz,
                                                           plan_name=meta["plan"]))
+                        # M3A-1.9加仓成交核实:受理!=成交,零成交不得
+                        # 虚增sz/名义/风险/保证金。查不到live不误判。
+                        _filled_sz=add_sz
+                        try:
+                            for _try_a in range(3):
+                                _live_a=self.client.positions(inst) or []
+                                if not _live_a:
+                                    break
+                                _live_sz_a=abs(float(_live_a[0].get("pos") or 0))
+                                _filled_sz=max(0.0,min(add_sz,_live_sz_a-sz))
+                                if _filled_sz>=add_sz-max(1e-8,add_sz*0.0001):
+                                    break
+                                if _try_a<2:
+                                    time.sleep(0.4)
+                        except Exception:
+                            _filled_sz=add_sz
+                        if _filled_sz<add_sz-max(1e-8,add_sz*0.0001):
+                            self.log({"action":"strong_add_unfilled",
+                                      "inst":inst,"plan":meta["plan"],
+                                      "add_sz_requested":add_sz,
+                                      "add_sz_filled":round(_filled_sz,8)})
+                            if _util_add:
+                                self.st.setdefault("util_add_until",{})[inst]=time.time()+60
+                        add_sz=round(_filled_sz,8)
+                        if add_sz<=0:
+                            continue
+                        add_margin=round(add_sz*price*ct/float(meta["leverage"]),4)
                         meta["sz"] = round(sz + add_sz, 8)
                         meta["intended_sz"] = round(
                             max(float(meta.get("intended_sz") or 0), sz) + add_sz, 8)
@@ -5061,10 +5212,12 @@ class Engine:
             _pocket_pct = 0.12 if _band_now == "protect" else plan["pocket_quarter_pct"]
             if (not _quarantined and _pocket_net_ok and margin and upl >= margin * _pocket_pct
                     and not self.st["pocket_done"].get(inst)
+                    and time.time() >= float(meta.get("pocket_retry_until") or 0)
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 # 只在落袋成功后置位:51169整仓已消失时confirm_closed
                 # 已清跟踪,再置pocket_done会污染同币重开的新仓
-                if self.partial_close(inst, meta, sz, 0.25, "pocket_quarter", upl):
+                if self.partial_close(inst, meta, sz, 0.25, "pocket_quarter", upl) \
+                        and inst in self.st.get("positions",{}):
                     self.st["pocket_done"][inst] = True
                 continue
             # 高点回落分批落袋（强趋势放宽、弱趋势早落；保护失败时收紧）
@@ -5076,9 +5229,11 @@ class Engine:
                 lines = (0.85, 0.65)
             stage = int(self.st["take_stage"].get(inst) or 0)
             if (not _quarantined and _pocket_net_ok and peak >= peak_min and stage < 2 and 0 < upl <= peak * lines[stage]
+                    and time.time() >= float(meta.get("pocket_retry_until") or 0)
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):
                 frac = 0.25 if stage == 0 else 1 / 3
-                if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl):
+                if self.partial_close(inst, meta, sz, frac, f"pocket_stage{stage+1}", upl) \
+                        and inst in self.st.get("positions",{}):
                     self.st["take_stage"][inst] = stage + 1
                 continue
             if ((peak >= peak_min or _band_now == "protect")
@@ -5239,6 +5394,9 @@ class Engine:
                               "roundtrip_cost_est": _cost,
                               "net_upl_est": _net})
                 return False
+        if reason.startswith("pocket") and time.time() < float(
+                meta.get("pocket_retry_until") or 0):
+            return False  # M3A-1.9零成交退避未到期恒不重试刷单
         spec = self.instrument(inst)
         close_sz = quantize_sz(sz * frac, spec["lotSz"])  # M2-2.13落袋同量化
         if close_sz <= 0 or close_sz >= sz or close_sz < float(spec.get("minSz") or 0):
@@ -5250,7 +5408,47 @@ class Engine:
             if "51169" in str(e):
                 # 整仓已消失(非落袋清跟踪):排全平pending对账全额
                 self.confirm_closed(inst, meta, "no_position_51169", upl)
+                return False
+            if reason.startswith("pocket") and "close_unfilled" in str(e):
+                # M3A-1.9落袋零成交终局:退避60/120/240,第3次恒
+                # 升级全平锁利(close-position备用通道);全平仍失败
+                # 恒隔离强平终局,绝不12秒死循环零成交。
+                _att=int(meta.get("pocket_unfilled_attempts") or 0)+1
+                meta["pocket_unfilled_attempts"]=_att
+                _back=pocket_close_backoff_s(_att)
+                meta["pocket_retry_until"]=time.time()+_back
+                self.log({"action":"pocket_close_unfilled_backoff",
+                          "inst":inst,"plan":meta.get("plan"),
+                          "reason":reason,"attempt":_att,
+                          "backoff_s":_back,"close_sz":close_sz,
+                          "error":str(e)[:150]})
+                if _att>=POCKET_UNFILLED_TERMINAL_ATTEMPTS:
+                    try:
+                        _live_t=self.client.positions(inst) or []
+                        _live_sz_t=abs(float(_live_t[0].get("pos") or 0)) if _live_t else sz
+                        self.close_position(
+                            inst,meta,"pocket_unfilled_terminal_full_close",
+                            _live_sz_t)
+                        self.log({"action":"pocket_unfilled_terminal_full_closed",
+                                  "inst":inst,"plan":meta.get("plan"),
+                                  "attempt":_att,"live_sz":_live_sz_t})
+                        self.drop_tracking(inst)
+                        return True
+                    except Exception as _te:
+                        if "51169" in str(_te):
+                            self.confirm_closed(inst,meta,"no_position_51169",upl)
+                            return False
+                        meta.update(quarantine=True,
+                            quarantine_reason="pocket_unfilled_terminal",
+                            quarantine_since=meta.get("quarantine_since") or now_iso(),
+                            quarantine_close_retry_ts=time.time()+60)
+                        self.log({"action":"pocket_unfilled_terminal_quarantine",
+                                  "inst":inst,"plan":meta.get("plan"),
+                                  "attempt":_att,"error":str(_te)[:150]})
             return False
+        if reason.startswith("pocket"):
+            meta["pocket_unfilled_attempts"]=0
+            meta.pop("pocket_retry_until",None)
         _parts = list(_close_fee or ()) + [None, "estimated", False,
                                             int(time.time() * 1000)]
         _pfee, _psrc, _prej, _order_ts = _parts[:4]
@@ -6131,8 +6329,11 @@ class Engine:
                                  "leverage_tier_why": meta.get("leverage_tier_why"),
                                  "m3_kind": meta.get("m3_kind"),
                                  "planned_risk": meta.get("planned_risk"),
+                                 "stress_risk": meta.get("stress_risk"),
                                  "risk_budget": meta.get("risk_budget"),
                                  "naked": bool(meta.get("naked")),
+                                 "protection_verified": bool(meta.get("protection_verified")),
+                                 "pocket_unfilled_attempts": int(meta.get("pocket_unfilled_attempts") or 0),
                                  "quarantine": bool(meta.get("quarantine")),
                                  "quarantine_reason": meta.get("quarantine_reason"),
                                  "entry_deviation_pct": meta.get("entry_deviation_pct"),
@@ -6166,6 +6367,13 @@ class Engine:
                 "max_probe": 0 if _disabled else M3_MAX_PROBE,
                 "total_planned_risk": 0.0 if _disabled else
                     m3_total_risk(self.st["positions"]),
+                # M3A-1.9总风险同口径勾稽:total=逐仓stress合计,
+                # planned合计单列,巡检不再拿planned合计对total。
+                "total_stress_risk": 0.0 if _disabled else
+                    m3_total_risk(self.st["positions"]),
+                "planned_risk_sum": 0.0 if _disabled else round(sum(
+                    float((m or {}).get("planned_risk") or 0)
+                    for m in (self.st["positions"] or {}).values()),4),
                 "total_risk_cap": M3_TOTAL_RISK,
                 "fee_1h_real": 0.0 if _disabled else m3_fee_1h_real(self.st),
                 "fee_1h_real_cap": M3_FEE_1H_REAL_CAP,

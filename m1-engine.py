@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.10"
+ENGINE_VERSION = "M3A-1.11"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -411,7 +411,18 @@ M3_DEADLINE_TS = datetime.datetime(
 # 根源1 fmt按lotSz数量级定小数位,lotSz=0.25/2.5类步长被截断成非倍数
 # (0.25->"0.2")触发51121,是我方格式bug非币不可交易。Decimal按步长
 # 原始字符串量化,数量恒为lotSz整数倍。
-from decimal import Decimal, ROUND_FLOOR
+from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_UP
+def fmt(x, step):
+    """M3A-1.11价格格式化恒Decimal按tick步长量化(覆盖strategy.fmt,
+    引擎单文件更新不带strategy.py)。旧fmt按step数量级定小数位:
+    tick=0.25/2.5类步长被截成非倍数,tick与价格小数位不一致时
+    把IOC穿盘口价截回盘口内(DOT px=0.5407发单order_px=0.54
+    远低于live mark 0.556,买入限价不穿盘口恒零成交)。
+    不变量:任一发单价格恒为tick整数倍,格式化永不改变已量化值。"""
+    d=Decimal(str(step or 0)); v=Decimal(str(x or 0))
+    if d<=0: return format(v.normalize(),'f')
+    q=(v/d).to_integral_value(rounding=ROUND_HALF_UP)*d
+    return format(q.normalize(),'f')
 def fmt_sz(sz, lot):
     d=Decimal(str(lot)); q=(Decimal(str(sz))/d).to_integral_value(rounding=ROUND_FLOOR)*d
     return format(q.normalize(),'f') if q==q.to_integral_value() else format(q,'f')
@@ -1475,14 +1486,32 @@ def pocket_close_backoff_s(attempt):
 POCKET_UNFILLED_TERMINAL_ATTEMPTS = 3
 
 def ioc_close_px(mark_px, side, tick):
-    """部分平仓备用通道IOC限价:穿盘口0.3%保成交,按tick取整。
-    平多卖出价低于mark、平空买入价高于mark。"""
-    mark=float(mark_px or 0); tick=float(tick or 0)
+    """部分平仓备用通道IOC限价:穿盘口0.3%保成交(M3A-1.11方向取整)。
+    平多卖出价低于mark、平空买入价高于mark。取整恒朝穿盘口方向
+    (买入ceil/卖出floor到tick),旧round最近取整在tick粗时可把
+    穿盘口价拉回mark内侧;穿幅恒>=max(0.3%,2tick),tick粗币种
+    (tick/mark>0.15%)0.3%不足一格时自动放大,恒真穿盘口。"""
+    mark=Decimal(str(mark_px or 0)); tick=Decimal(str(tick or 0))
     if mark<=0: return 0.0
-    px=mark*(0.997 if side=="long" else 1.003)
+    cross=max(mark*Decimal("0.003"), tick*2)
+    px=mark-cross if side=="long" else mark+cross
     if tick>0:
-        px=round(px/tick)*tick
-    return round(px,10)
+        rnd=ROUND_FLOOR if side=="long" else ROUND_CEILING
+        px=(px/tick).to_integral_value(rounding=rnd)*tick
+    return float(px)
+
+def ioc_mark_px(live_row, ticker_px):
+    """M3A-1.11 IOC定价基准恒live仓位markPx优先。旧版用
+    market/tickers的last:模拟盘撮合价与公共ticker last可背离
+    (DOT live mark 0.556 vs ticker推导px 0.5407,差2.8%),
+    以last定IOC买价不穿模拟盘盘口恒零成交。live mark缺失
+    才退ticker;两者背离>0.5%恒以live为准并回传背离率落日志。"""
+    live=float((live_row or {}).get("markPx") or 0)
+    tick_px=float(ticker_px or 0)
+    if live>0:
+        div=abs(tick_px-live)/live if tick_px>0 else None
+        return live, "live_mark", div
+    return tick_px, "ticker_last", None
 
 def algo_pending_total_sz(rows):
     """pending algo占用张数合计(reduce-only额度占用量)。"""
@@ -4679,14 +4708,25 @@ class Engine:
             # IOC限价穿盘口0.3%再核余量;close-position只平全仓,
             # 部分平恒不得冒用。DOT pocket 270张连撤8次即此根源类。
             try:
-                _mark=self.mark_px(inst)
+                _ticker_px=self.mark_px(inst)
+                _mark,_mark_src,_mark_div=ioc_mark_px(_row,_ticker_px)
                 _tick=float(self.instrument(inst).get("tickSz") or 0)
                 _px=ioc_close_px(_mark,meta["side"],_tick)
-                if _px>0:
+                # 发单前终闸:IOC价恒真穿live mark(买>mark/卖<mark),
+                # 不穿恒不发必死单,落日志判因(旧版0.54<0.556连发)。
+                _crosses=(_px>_mark if meta["side"]!="long" else 0<_px<_mark)
+                if _px>0 and not _crosses:
+                    self.log({"action":"close_partial_ioc_px_not_crossing",
+                              "inst":inst,"plan":meta["plan"],"reason":reason,
+                              "sz":sz,"px":_px,"mark_px":_mark,
+                              "mark_source":_mark_src,"ticker_px":_ticker_px,
+                              "tick":_tick,"side":meta["side"]})
+                if _px>0 and _crosses:
                     _ibody=self.order_body(inst,meta["side"],sz,
                                            reduce_only=True,
                                            plan_name=meta["plan"])
-                    _ibody.update(ordType="ioc",px=fmt(_px,_tick) if _tick else str(_px))
+                    _px_sent=fmt(_px,_tick) if _tick else str(_px)
+                    _ibody.update(ordType="ioc",px=_px_sent)
                     _iresp=self._place_order(_ibody)
                     _ord_id=(_iresp[0] or {}).get("ordId") or _ord_id
                     for _try2 in range(3):
@@ -4696,9 +4736,28 @@ class Engine:
                             break
                         if _try2<2:
                             time.sleep(0.4)
+                    # 真实成交终局验证:live余量减少为终局,另查订单
+                    # accFillSz/state/order_px与发单价勾稽,价格被
+                    # 交易所改写/截断恒可见,不再只看filled布尔。
+                    _iostate={}
+                    try:
+                        _irows=self.client.request(
+                            "GET",f"/api/v5/trade/order?instId={inst}&ordId={_ord_id}",
+                            private=True) or []
+                        _iostate=_irows[0] if _irows else {}
+                    except Exception:
+                        pass
                     self.log({"action":"close_partial_ioc_fallback",
                               "inst":inst,"plan":meta["plan"],
                               "reason":reason,"sz":sz,"px":_px,
+                              "px_sent":_px_sent,"mark_px":_mark,
+                              "mark_source":_mark_src,
+                              "ticker_px":_ticker_px,
+                              "mark_divergence":_mark_div,"tick":_tick,
+                              "ord_id":_ord_id,
+                              "order_state":_iostate.get("state"),
+                              "order_px":_iostate.get("px"),
+                              "acc_fill_sz":_iostate.get("accFillSz"),
                               "live_before":_live_sz,"live_after":_remain,
                               "filled":bool(_remain <= _expect + max(1e-8,_live_sz*0.0001))})
             except Exception as _e2:

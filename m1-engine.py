@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3-3.1"
+ENGINE_VERSION = "M3-3.2"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -1756,6 +1756,155 @@ def migrate_51121_blacklist(st):
     st["blacklist_51121_migrated"]=True
     return moved
 
+# M3-3.2 NEAR误入账一次性对账更正(用户2026-12-22 12:01确认更正):
+# 11:51:51 NEAR探针(planned_risk约1.45)11:52:00 hard_cut est-5.8971,
+# pending11:52:15误配M2旧历史posId4206644568531292160入账-7.9251
+# (snapshot核:fee=0.1491 real、fee_added_to_cum=0.108、funding=0)。
+# 不变量:①只认该posId+NEAR+金额-7.9251的booked行,找不到不更正
+# 不凭常量改账;②realized加回7.9251,真实费累计只回滚实际进累计
+# 的fee_added_to_cum差额0.108(余0.0411为本仓close真实费已计,恢复
+# fee_pre_counted防真历史入账双记),fee_events/fee_events_real同步
+# 摘除该差额事件;③原入账行不删,snapshot标注已更正,另记更正行
+# +7.9251审计(correction_id恒定);④真NEAR平仓pending被误配消费,
+# 按open/close行重排pending待对账(est不入账,超planned容差隔离待核
+# 由3.1闸处理),绝不拿est冒充真实入账;⑤state marker幂等,重启/
+# 重复启动恒只更正一次,counted_pos_ids保留旧posId防再消费;
+# ⑥权益梯度由更正后realized派生,假账触发的fail终局在更正后
+# realized权益>185时解除(deadline/target终局不解除)。
+M3_NEAR_CORRECTION_ID = "m3_near_misbooking_4206644568531292160"
+M3_NEAR_MISBOOKED_POS_ID = "4206644568531292160"
+
+def migrate_m3_near_misbooking(st, recent):
+    """一次性更正NEAR误入账(纯函数可测)。返回更正信息dict或None。"""
+    if not isinstance(st, dict) or st.get("round") != "M3" \
+            or not st.get("m3_reset_done"):
+        return None
+    if st.get("m3_near_misbooking_corrected"):
+        return None
+    row = None
+    for r in recent or []:
+        if r.get("action") in ("pending_realized_booked",
+                               "missing_position_history_booked") \
+                and r.get("inst") == "NEAR-USDT-SWAP" \
+                and str(r.get("posId") or "") == M3_NEAR_MISBOOKED_POS_ID \
+                and abs(float(r.get("realized_pnl") or 0) + 7.9251) < 0.00005:
+            row = r
+            break
+    if row is None:
+        return None
+    plan = row.get("plan") or M3_PLAN
+    realized = st.setdefault("realized", {})
+    before_realized = round(float(realized.get(plan, 0) or 0), 4)
+    realized[plan] = round(before_realized + 7.9251, 4)
+    fee_added = round(float(row.get("fee_added_to_cum") or 0), 4)
+    fees = st.setdefault("fees", {})
+    before_fees = round(float(fees.get(plan, 0) or 0), 4)
+    if fee_added:
+        fees[plan] = round(max(0.0, before_fees - fee_added), 4)
+        for _key in ("fee_events", "fee_events_real"):
+            _ev = (st.get(_key) or {}).get(plan) or []
+            for _i in range(len(_ev) - 1, -1, -1):
+                try:
+                    if abs(float(_ev[_i][1]) - fee_added) < 0.00005:
+                        del _ev[_i]
+                        break
+                except (TypeError, ValueError, IndexError):
+                    continue
+    funding_fee = round(float(row.get("funding_fee") or 0), 4)
+    if funding_fee:
+        fund = st.setdefault("funding", {})
+        fund[plan] = round(float(fund.get(plan, 0) or 0) - funding_fee, 4)
+    # 本仓close真实费预记恢复:fee总0.1491-fee_added0.108=0.0411已在
+    # 累计内,真历史入账_book_fee_delta须先扣它,只补剩余差额。
+    fee_pre = round(max(0.0, abs(float(row.get("fee") or 0)) - fee_added), 4)
+    fee_pre_restored = 0.0
+    if fee_pre and "NEAR-USDT-SWAP" not in (st.get("positions") or {}) \
+            and not float((st.get("fee_pre_counted") or {}).get(
+                "NEAR-USDT-SWAP", 0) or 0):
+        st.setdefault("fee_pre_counted", {})["NEAR-USDT-SWAP"] = fee_pre
+        fee_pre_restored = fee_pre
+    # 真NEAR平仓pending重排:从open/close/pending_queued行取证,
+    # 无同币全平pending且无跟踪仓才排,防与新仓pending冲突。
+    requeued = False
+    pend = st.setdefault("pending_realized", [])
+    if "NEAR-USDT-SWAP" not in (st.get("positions") or {}) and not any(
+            not q.get("partial") and q.get("inst") == "NEAR-USDT-SWAP"
+            for q in pend):
+        _open = next((r for r in reversed(list(recent or []))
+                      if r.get("action") == "open"
+                      and r.get("inst") == "NEAR-USDT-SWAP"
+                      and str(r.get("ts") or "") < str(row.get("ts") or "9999")), {})
+        _queued = next((r for r in reversed(list(recent or []))
+                        if r.get("action") == "pending_queued"
+                        and r.get("inst") == "NEAR-USDT-SWAP"
+                        and str(r.get("ts") or "") <= str(row.get("ts") or "9999")), {})
+        _notional = float(_open.get("notional") or 206.4)
+        _entry = float(_open.get("entry_price") or 2.15)
+        _sl = float(_open.get("sl") or 0)
+        _sl_pct = abs(_sl - _entry) / _entry if _entry and _sl else 0.006
+        _planned = round(_notional * (_sl_pct + 2 * TAKER_FEE_RATE), 4)
+        pend.append({
+            "inst": "NEAR-USDT-SWAP", "plan": plan,
+            "opened_at": _open.get("ts") or "2026-12-22T11:51:51",
+            "round": "M3", "planned_risk": _planned,
+            "risk_budget": M3_PROBE_RISK, "m3_kind": "probe",
+            "side": _open.get("side") or "short",
+            "price": _entry, "entry_price": _entry,
+            "margin_est": _open.get("margin_est") or 10.32,
+            "notional": _notional,
+            "leverage": _open.get("leverage") or 20,
+            "queued_at": now_iso(),
+            "est_pnl": _queued.get("est_pnl", -5.8971),
+            "attempts": 0, "pos_id": None, "reason": "hard_cut",
+            "close_sz": _queued.get("close_sz") or _open.get("sz") or 9.6,
+            "partial": False, "recovered_correction": True,
+            "correction_id": M3_NEAR_CORRECTION_ID})
+        requeued = True
+    # 假账触发的失败终局解除(更正后realized权益>185才解,防振荡)
+    eq_realized = round(M3_INITIAL + float(realized.get(plan, 0) or 0), 4)
+    terminal_cleared = False
+    if st.get("m3_terminal_reason") == "m3_fail_line" \
+            and eq_realized > M3_DERISK_EQ:
+        st["m3_terminal_stop"] = False
+        st.pop("m3_terminal_reason", None)
+        st.pop("m3_terminal_at", None)
+        if not st.get("control_stop"):
+            st["stopped"] = False
+        terminal_cleared = True
+    if eq_realized > M3_DERISK_EQ and plan in (st.get("fail_line_plans") or []):
+        st["fail_line_plans"] = [x for x in st["fail_line_plans"] if x != plan]
+    info = {
+        "correction_id": M3_NEAR_CORRECTION_ID,
+        "posId": M3_NEAR_MISBOOKED_POS_ID, "plan": plan,
+        "inst": "NEAR-USDT-SWAP", "realized_correction": 7.9251,
+        "fee_correction": -fee_added, "fee_added_rolled_back": fee_added,
+        "fee_pre_restored": fee_pre_restored,
+        "funding_correction": -funding_fee,
+        "realized_before": before_realized,
+        "realized_after": realized[plan],
+        "fees_before": before_fees, "fees_after": fees.get(plan, 0),
+        "equity_realized_after": eq_realized,
+        "equity_band_after": m3_equity_band(eq_realized),
+        "pending_requeued": requeued,
+        "terminal_cleared": terminal_cleared,
+        "original_ts": row.get("ts"), "corrected_at": now_iso()}
+    st["m3_near_misbooking_corrected"] = info
+    st.setdefault("ledger_corrections", []).append(info)
+    return info
+
+def annotate_correction_rows(st, rows):
+    """snapshot输出标注:原误入账行不删,标已更正指向更正行。"""
+    if not (st or {}).get("m3_near_misbooking_corrected"):
+        return rows
+    for r in rows or []:
+        if str(r.get("posId") or "") == M3_NEAR_MISBOOKED_POS_ID \
+                and r.get("action") in ("pending_realized_booked",
+                                        "missing_position_history_booked"):
+            r["corrected"] = True
+            r["correction_id"] = M3_NEAR_CORRECTION_ID
+            r["amount_status"] = "已更正:误配M2旧轮次历史,见更正行"
+    return rows
+
 class Engine:
     def __init__(self, cfg, client, state_path=None, snapshot_path=None, log_path=None, bus=None):
         self.cfg, self.client = cfg, client
@@ -1771,6 +1920,36 @@ class Engine:
         migrate_51121_blacklist(self.st)  # M2-2.7 fmt bug误杀移出永久拉黑
         self.recent = restore_recent_actions(self.log_path)
         self.errors = []
+        # M3-3.2 NEAR误入账一次性更正(用户确认):状态先改+落盘,
+        # 更正行/重排pending行进日志与空间明细,原行保留审计。
+        _corr = migrate_m3_near_misbooking(self.st, self.recent)
+        if _corr:
+            self.log({"action": "ledger_correction_misbooking",
+                      "plan": _corr["plan"], "inst": _corr["inst"],
+                      "realized_pnl": _corr["realized_correction"],
+                      "amount_status": "更正入账:撤销误配M2旧历史-7.9251",
+                      "fee": _corr["fee_correction"], "fee_source": "real",
+                      "fee_counted_elsewhere": True,
+                      "posId": _corr["posId"],
+                      "correction_id": _corr["correction_id"],
+                      "correction_of_ts": _corr["original_ts"],
+                      "fee_added_rolled_back": _corr["fee_added_rolled_back"],
+                      "equity_realized_after": _corr["equity_realized_after"],
+                      "equity_band_after": _corr["equity_band_after"]})
+            if _corr["pending_requeued"]:
+                self.log({"action": "pending_queued",
+                          "plan": _corr["plan"], "inst": _corr["inst"],
+                          "reason": "hard_cut", "partial": False,
+                          "close_sz": 9.6, "est_pnl": -5.8971,
+                          "realized_pnl": None,
+                          "amount_status": "待对账:更正后重排真平仓",
+                          "fee": -0.041142, "fee_source": "real",
+                          "fee_counted_elsewhere": True,
+                          "correction_id": _corr["correction_id"]})
+            try:
+                self.store.save(self.st)  # marker+金额原子落盘防重复更正
+            except Exception:
+                pass
         self.ledger = SafeLedger(self.st, self.log)
         for _dq in dedupe_pending_realized(self.st):  # M2-2.17存量BCH类重复pending启动去重
             self.log({"action": "pending_duplicate_deduped_startup",
@@ -4929,8 +5108,9 @@ class Engine:
                 "open_diag": getattr(self, "_open_diag", None) or self.st.get("open_diag") or {},
                 "scan_top": self._scan_cache[1][:8],
                 "errors": self.errors[-10:],
-                "recent_actions": [self._ensure_trade_row(dict(r))
-                                   for r in _recent_m3]}
+                "ledger_corrections": self.st.get("ledger_corrections", []),
+                "recent_actions": annotate_correction_rows(self.st, [
+                    self._ensure_trade_row(dict(r)) for r in _recent_m3])}
         atomic_write_json(self.snapshot_path, snap)
         return snap
 

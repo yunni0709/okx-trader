@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.23"
+ENGINE_VERSION = "M2-2.24"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,15 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.24闲置diag被限频/早退吞没(08:24巡检:北零仓5槽闲置36m,
+# open_no_candidates_diag最后08:03后21m未现,market_scan持续至
+# 08:21,冷却到期后阻挡原因不可查;同07:04-07:14类)。根源类:
+# diag只在chosen为空且slots>=2时产出且300s限频,预算<=0/信号异常
+# return/有候选但被令牌帽/保证金/下单失败全挡/失败线/守卫停开等
+# 早退路径全无diag,闲置不可审计。不变量:每轮_open_plan任一出口
+# (含成功开仓)恒更新snapshot plans[].open_diag{ts,reason,slots,
+# held,reject_reasons}并落日志,无限频;diag不进recent_actions防
+# 每轮刷屏挤掉交易行,restore尾读同样过滤diag保交易行恢复。
 # M2-2.23保本线未扣往返手续费复发(07:44巡检:北XLM名义2999.7
 # 往返真实费2.9992约4%保证金,旧保本SL仅偏移入场0.05%只够一边
 # taker费,锁利毛额约+0.8扣费净负;pocket_stage1在整仓浮盈回吐
@@ -1163,14 +1172,15 @@ def restore_recent_actions(log_path, limit=200):
     except OSError:
         return []
     out = []
-    for ln in lines[-limit:]:
+    for ln in lines[-max(limit * 20, limit):]:  # M2-2.24 diag每轮落盘,尾读放大后过滤
         try:
             r = json.loads(ln)
         except Exception:
             continue
-        if isinstance(r, dict) and r.get("action"):
+        if isinstance(r, dict) and r.get("action") and r.get("action") not in (
+                "open_idle_diag", "open_no_candidates_diag"):
             out.append(r)
-    return out
+    return out[-limit:]
 
 
 def migrate_loser_cooldowns(st, now=None):
@@ -1366,7 +1376,8 @@ class Engine:
         except Exception:
             pass
         obj = {"ts": now_iso(), **obj}
-        self.recent.append(obj); del self.recent[:-200]
+        if obj.get("action") not in ("open_idle_diag", "open_no_candidates_diag"):
+            self.recent.append(obj); del self.recent[:-200]  # M2-2.24 diag走snapshot.open_diag,不挤交易行
         self.bus.emit("log", obj)
         try:
             with open(self.log_path, "a", encoding="utf-8") as f:
@@ -3100,6 +3111,24 @@ class Engine:
             except Exception as e:
                 self.errors.append({"inst": inst, "error": str(e)[:120]})
 
+    def _open_idle_diag(self, plan_name, reason, slots=None, held=None,
+                        reject_reasons=None, action="open_idle_diag", **extra):
+        """M2-2.24每轮闲置诊断:恒更新快照字段+落日志,无限频。"""
+        if held is None:
+            held = sum(1 for m in self.st.get("positions", {}).values()
+                       if m.get("plan") == plan_name)
+        if slots is None:
+            slots = max(0, PLANS[plan_name]["max_positions"] - held)
+        diag = {"action": action, "plan": plan_name, "reason": reason,
+                "slots": slots, "held": held, "idle": slots > 0,
+                "reject_reasons": dict(reject_reasons or {}), **extra}
+        if not hasattr(self, "_open_diag"):
+            self._open_diag = {}
+        self._open_diag[plan_name] = diag
+        self.st.setdefault("open_diag", {})[plan_name] = diag
+        self.log(dict(diag))
+        return diag
+
     def open_new(self, live_by, deadline_ts):
         # 南北两条线并行跑，互不抢周期预算
         deadline_ts = max(deadline_ts, time.time() + 60)
@@ -3112,19 +3141,24 @@ class Engine:
                     f.result(timeout=90)
                 except Exception as e:
                     self.errors.append({"stage": "open_new", "error": str(e)[:150]})
+                    for _pn in ("nantianmen", "beitianmen"):
+                        self._open_idle_diag(_pn, "open_plan_error",
+                                             error=str(e)[:150])
 
     def _open_plan(self, plan_name, live_by, deadline_ts):
         hour = datetime.datetime.now().hour
         plan = PLANS[plan_name]
         if time.time() > deadline_ts:
-            self.log({"action": "cycle_budget_skip_open", "plan": plan_name}); return
+            self.log({"action": "cycle_budget_skip_open", "plan": plan_name})
+            self._open_idle_diag(plan_name, "cycle_budget_skip_open"); return
         _, eq_live, eq_est = self.equity(plan_name, live_by)
         if eq_est <= plan["fail_line"] or plan_name in self.st.get("fail_line_plans",[]):
             _last=float(self.st.setdefault("fail_line_log_ts",{}).get(plan_name,0))
             if time.time()-_last>=600:  # 同状态限频10分钟,防fail_line刷屏污染明细
                 self.st["fail_line_log_ts"][plan_name]=time.time()
                 self.log({"action": "fail_line_hit", "plan": plan_name, "equity_live": round(eq_live, 2)})
-            return
+            self._open_idle_diag(plan_name, "fail_line_hit",
+                                 equity_live=round(eq_live, 2)); return
         _guard = fail_line_guard_terms(eq_est, plan_name)  # M2-2.22近线梯度
         if _guard[0] == "stop":
             _last=float(self.st.setdefault("fail_line_guard_log_ts",{}).get(plan_name,0))
@@ -3134,12 +3168,14 @@ class Engine:
                           "plan": plan_name, "equity_live": round(eq_live, 2),
                           "fail_line": plan["fail_line"],
                           "buffer": round(eq_est - plan["fail_line"], 2)})
-            return
+            self._open_idle_diag(plan_name, "fail_line_guard_stop_open",
+                                 equity_live=round(eq_live, 2)); return
         if eq_est >= plan["target"]:
             self.log({"action": "target_hit_stop_opening", "plan": plan_name})
-            return
+            self._open_idle_diag(plan_name, "target_hit_stop_opening"); return
         if DEADLINE is not None and datetime.datetime.now() >= DEADLINE:
-            self.log({"action": "deadline_stop_opening", "plan": plan_name}); return
+            self.log({"action": "deadline_stop_opening", "plan": plan_name})
+            self._open_idle_diag(plan_name, "deadline_stop_opening"); return
         held = [i for i, m in self.st["positions"].items() if m["plan"] == plan_name]
         slots = min(plan["max_positions"], _guard[2]) - len(held)  # M2-2.22近线仓数帽
         scan = self.scan_universe()
@@ -3155,18 +3191,23 @@ class Engine:
                                                 if c not in plan["coins"]]
             if slots <= 0 and opp:
                 self._south_opportunity_rotate(live_by, opp)
-                return
+                self._open_idle_diag(plan_name, "slots_full_rotate_check",
+                                     slots=slots, held=len(held)); return
         else:
             plan_coins = plan["coins"]
         if slots <= 0:
-            return
+            self._open_idle_diag(plan_name, "slots_full",
+                                 slots=slots, held=len(held)); return
         used = sum(float(m.get("margin_est") or 0)
                    for m in self.st["positions"].values() if m["plan"] == plan_name)
         budget_total = (max(plan["budget_floor"], eq_est * plan["deploy_pct"])
                         if eq_est > plan["initial"] else eq_est * plan["deploy_pct"])
         budget_left = budget_total - used
         if budget_left <= 0:
-            return
+            self._open_idle_diag(plan_name, "budget_exhausted", slots=slots,
+                                 held=len(held),
+                                 budget_total=round(budget_total, 1),
+                                 budget_left=round(budget_left, 1)); return
         power = plan_name == "nantianmen" and hour >= POWER_HOUR
         min_score = POWER_MIN_SCORE if power else plan["min_score"]
         if slots >= 3:
@@ -3228,7 +3269,10 @@ class Engine:
                 if _cap_hit:
                     # 豁免探针失败只跳过该币,不连带整轮开仓停摆
                     _rej[coin]="coin_4h_cap3_signal_error"; continue
-                return
+                _rej[coin]="signal_error"
+                self._open_idle_diag(plan_name, "signal_error", slots=slots,
+                                     held=len(held), reject_reasons=_rej,
+                                     error=str(e)[:120]); return
             # M2-2.12:4h上限移到取信号后判豁免(旧顺序强信号也穿不过);
             # 拉黑/pending/spec/held/reopen仍在信号前全挡,不豁免。
             _loser_cd = recent_loser_cooldown(self.st, inst)  # M2-2.22
@@ -3309,18 +3353,16 @@ class Engine:
         # same_dir_scales分配时执行,单仓帽见major_south_caps。
         chosen = cands[:slots]
         if not chosen:
-            # 闲置可审计:空槽>=2且无候选时5分钟一条诊断,分清门槛/同向/冷却
-            _dk = "no_cand_diag_ts"
-            if slots >= 2 and time.time() - float(self.st.get(_dk, {}).get(plan_name, 0)) >= 300:
-                self.st.setdefault(_dk, {})[plan_name] = time.time()
-                self.log({"action": "open_no_candidates_diag", "plan": plan_name,
-                          "slots": slots, "plan_coins": len(plan_coins),
-                          "held_side_margin": {k: round(v, 1) for k, v in _held_side.items()},
-                          "budget_total": round(budget_total, 1),
-                          "min_score": round(min_score, 6),
-                          "fee_tier": _fee_info["tier"], "scan_n": _idle_scan_n,
-                          "scan_top": [r["coin"] for r in scan[:12]],
-                          "reject_reasons": _rej})
+            # M2-2.24闲置可审计:每轮恒产diag(旧slots>=2+300s限频致21m无diag)
+            self._open_idle_diag(
+                plan_name, "no_candidates", slots=slots, held=len(held),
+                reject_reasons=_rej, action="open_no_candidates_diag",
+                plan_coins=len(plan_coins),
+                held_side_margin={k: round(v, 1) for k, v in _held_side.items()},
+                budget_total=round(budget_total, 1),
+                min_score=round(min_score, 6),
+                fee_tier=_fee_info["tier"], scan_n=_idle_scan_n,
+                scan_top=[r["coin"] for r in scan[:12]])
             return
         weights = WEIGHTS[:len(chosen)]
         by_side = {}
@@ -3341,9 +3383,11 @@ class Engine:
             hist = dedup
             self.st["token_dedup_done"][plan_name] = True
         self.st["open_history"][plan_name] = hist
+        _blocked = {}; _opened = []
         for sig, w in zip(chosen, weights):
             if time.time() > deadline_ts:
-                return
+                _blocked[sig["inst"].split("-")[0]] = "cycle_budget"
+                break
             _refill = False
             if len(hist) >= _eff_cap:
                 # M2-2.4:硬顶防过度交易不变,但集体平仓后持仓<3闲置时给
@@ -3369,6 +3413,7 @@ class Engine:
                     else:
                         _sup = self.st.setdefault("skip_suppressed", {})
                         _sup[_key] = int(_sup.get(_key, 0)) + 1
+                    _blocked[sig["inst"].split("-")[0]] = "open_rate_cap"
                     continue
                 self.st.setdefault("refill_history", {}).setdefault(
                     plan_name, []).append(time.time())
@@ -3417,12 +3462,17 @@ class Engine:
                 self.log({"action": "open_skip_margin_too_small", "plan": plan_name,
                           "inst": sig["inst"], "margin": round(margin, 4),
                           "min_margin": min_margin, "suppress_s": 300})
+                _blocked[sig["inst"].split("-")[0]] = "margin_too_small"
                 continue
             hist.append(time.time())  # 尝试即计数(含失败/拒单),口径与adapt一致
             self.st["open_history"][plan_name] = hist
             try:
-                self.open_position(plan_name, sig, margin, lev)
+                if self.open_position(plan_name, sig, margin, lev) is not False:
+                    _opened.append(sig["inst"])
+                else:
+                    _blocked[sig["inst"].split("-")[0]] = "open_refused"
             except Exception as e:
+                _blocked[sig["inst"].split("-")[0]] = "open_failed"
                 self.st["cooldown_until"][sig["inst"]] = max(
                     float(self.st["cooldown_until"].get(sig["inst"], 0)), time.time() + 60)
                 self._blacklist_untradable(sig["inst"], e)
@@ -3435,7 +3485,14 @@ class Engine:
                           "lotSz": _sp.get("lotSz"), "minSz": _sp.get("minSz"),
                           "ctVal": _sp.get("ctVal"),
                           "error": str(e)[:150]})
-
+        # M2-2.24有候选但全被帽/保证金/拒单挡下同样恒产diag,成功也刷新
+        self._open_idle_diag(
+            plan_name, "opened" if _opened else "chosen_blocked",
+            slots=max(0, slots - len(_opened)), held=len(held) + len(_opened),
+            reject_reasons={**_rej, **_blocked},
+            chosen=[c["inst"] for c in chosen], opened=_opened,
+            min_score=round(min_score, 6), fee_tier=_fee_info["tier"],
+            scan_top=[r["coin"] for r in scan[:12]])
 
     def fee_throttle(self, plan_name, equity, now=None):
         """M2-2.10自适应降频评估:返回(cap,score_mult,info)。调档记日志审计。"""
@@ -3506,7 +3563,9 @@ class Engine:
                 "open_cap_effective": self.fee_throttle(plan_name,eq_live)[0],
                 "fee_throttle_tier": self.fee_throttle(plan_name,eq_live)[2]["tier"],
                 "funding_cum": (self.st.get("funding") or {}).get(plan_name, 0),
-                "position_count": len(rows), "positions": rows}
+                "position_count": len(rows), "positions": rows,
+                "open_diag": (getattr(self, "_open_diag", {}) or
+                              self.st.get("open_diag") or {}).get(plan_name)}
         snap = {"round": "M2", "strategy": "S3.18", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
                 "simulated": True, "dry_run": self.cfg.dry_run,
                 "live_positions": len(live), "tracked_positions": len(self.st["positions"]),
@@ -3524,7 +3583,9 @@ class Engine:
                                    "attempts": q.get("attempts", 0),
                                    "held": bool(q.get("held_alerted"))}
                                   for q in self.st["pending_realized"][:30]], "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,
-                "plans": plans, "scan_top": self._scan_cache[1][:8],
+                "plans": plans,
+                "open_diag": getattr(self, "_open_diag", None) or self.st.get("open_diag") or {},
+                "scan_top": self._scan_cache[1][:8],
                 "errors": self.errors[-10:],
                 "recent_actions": [self._ensure_trade_row(dict(r)) for r in self.recent[-80:]]}
         atomic_write_json(self.snapshot_path, snap)

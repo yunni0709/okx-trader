@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.7"
+ENGINE_VERSION = "M3A-1.8"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -1476,6 +1476,19 @@ def close_terms(pos_mode, side):
     if pos_mode == "long_short_mode":
         return {"posSide": side}
     return {"reduceOnly": "true"}
+
+def close_position_body(inst, pos_mode, side, mgn_mode="isolated"):
+    """M3A-1.8全平备用通道body:OKX close-position端点按仓位
+    平全部并autoCxl自动撤algo,不受reduce-only额度/市价单被
+    canceled零成交影响(DOT强平10次canceled根源类)。long_short
+    带posSide,net不带。"""
+    body={"instId":inst,"mgnMode":mgn_mode or "isolated","autoCxl":"true"}
+    if pos_mode=="long_short_mode":
+        body["posSide"]=side
+    return body
+
+def algo_rows_present(rows):
+    return any((r or {}).get("algoId") for r in rows or [])
 
 def quarantine_force_close_due(meta, pending, blacklisted, now=None):
     """隔离/held活仓强制平仓到期判定(M2-2.18)。
@@ -3729,7 +3742,7 @@ class Engine:
         终闸兜底),返回(撤单数,占用张数)。"""
         try:
             algos = []
-            for ot in ("oco", "conditional"):
+            for ot in ("oco", "conditional", "trigger"):
                 algos += self.client.request(
                     "GET", f"/api/v5/trade/orders-algo-pending?ordType={ot}&instId={inst}",
                     private=True) or []
@@ -3752,6 +3765,43 @@ class Engine:
                       "inst": inst, "reason": reason,
                       "error": str(e)[:150]})
             return 0, 0.0
+
+    def _algo_pending_exists(self, inst):
+        for _try in range(3):
+            try:
+                rows=[]
+                for ot in ("oco","conditional","trigger"):
+                    rows += self.client.request(
+                        "GET",f"/api/v5/trade/orders-algo-pending?ordType={ot}&instId={inst}",
+                        private=True) or []
+                if algo_rows_present(rows):
+                    return True
+            except Exception as e:
+                self.log({"action":"algo_pending_verify_failed","inst":inst,
+                          "error":str(e)[:120]})
+                return False
+            if _try<2:
+                time.sleep(0.4)
+        return False
+
+    def _close_via_close_position(self, inst, meta, reason):
+        """全平备用:close-position端点,回执须sCode=0。"""
+        _mgn="isolated"
+        try:
+            _rows=self.client.positions(inst) or []
+            if _rows:
+                _mgn=_rows[0].get("mgnMode") or _mgn
+        except Exception:
+            pass
+        body=close_position_body(inst,self.client.pos_mode(),meta["side"],_mgn)
+        resp=self.client.request("POST","/api/v5/trade/close-position",
+                                 body,private=True) or []
+        if not resp or str((resp[0] or {}).get("sCode") or "")!="0":
+            raise OkxError("close_position_rejected",
+                           str((resp[0] or {}).get("sMsg") if resp else "empty"),resp)
+        self.log({"action":"close_via_close_position_ok","inst":inst,
+                  "reason":reason,"mgn_mode":_mgn})
+        return resp
 
     def place_algo_protection(self, inst, meta, allow_loosen=True):
         # M3A-1.3保护价恒按live avgPx/mark重算(DOT SL低于mark
@@ -3789,7 +3839,14 @@ class Engine:
         body.update(close_terms(self.client.pos_mode(), meta["side"]))
         try:
             self._place_algo(body)
-            return True
+            # M3A-1.8挂单受理!=保护成立:核pending真存在才True,
+            # DOT protection_replaced ok但交易所无单=假ok根源。
+            if self._algo_pending_exists(inst):
+                meta["protection_verified"]=True
+                return True
+            self.log({"action":"algo_protection_not_in_pending","inst":inst})
+            meta["protection_verified"]=False
+            raise OkxError("algo_not_pending","algo accepted but not in pending",None)
         except Exception as e:
             # TP/SL触发价被现价穿越(51277/51278)时按现价放宽距离重试一次，防中止循环
             try:
@@ -3812,6 +3869,9 @@ class Engine:
                     body["algoClOrdId"] = cl_ord_id(meta["plan"], inst,
                                                     meta["side"] + "_algo2")
                     self._place_algo(body)
+                    if not self._algo_pending_exists(inst):
+                        raise OkxError("algo_not_pending","retry algo not in pending",None)
+                    meta["protection_verified"]=True
                     self.log({"action": "algo_protection_retry_ok", "inst": inst})
                     return True
             except Exception:
@@ -3851,7 +3911,7 @@ class Engine:
         try:
             for _try in range(2):
                 algos = []
-                for ot in ("oco", "conditional"):
+                for ot in ("oco", "conditional", "trigger"):
                     algos += self.client.request(
                         "GET",
                         f"/api/v5/trade/orders-algo-pending?ordType={ot}&instId={inst}",
@@ -4376,6 +4436,22 @@ class Engine:
                 break
             if _try < 2:
                 time.sleep(0.4)
+        if (_remain is None or _remain > _expect + max(1e-8, _live_sz * 0.0001)) \
+                and sz >= _live_sz - max(1e-8,_live_sz*0.0001):
+            # M3A-1.8市价平仓单canceled零成交(DOT强平10次)恒走
+            # close-position备用通道再核余量,不原样重试被撤单。
+            try:
+                self._close_via_close_position(inst, meta, reason)
+                for _try2 in range(3):
+                    _after2=self.client.positions(inst)
+                    _remain=abs(float(_after2[0].get("pos") or 0)) if _after2 else 0.0
+                    if _remain <= _expect + max(1e-8,_live_sz*0.0001):
+                        break
+                    if _try2<2:
+                        time.sleep(0.4)
+            except Exception as _e2:
+                self.log({"action":"close_position_fallback_failed","inst":inst,
+                          "reason":reason,"error":str(_e2)[:150]})
         if _remain is None or _remain > _expect + max(1e-8, _live_sz * 0.0001):
             _ostate = {}
             try:
@@ -4474,13 +4550,14 @@ class Engine:
             # 平live余量:成功不新排pending(held那笔等history入账,
             # 防双记),失败保留跟踪60s重试,51169清跟踪留pending。
             _held_pend = held_full_pending(self.st, inst)
+            _algo_n = -1
             # M3A-1.7隔离终局优先:保护单已真挂上(algo pending存在+
             # 方向有效)恒清隔离恢复正常管理/利用率滚动,不再与强平
             # 并行自相矛盾卡死(DOT强平8次零成交+paused挡补仓)。
             if meta.get("quarantine") and not _held_pend:
                 try:
                     _algos_q=[]
-                    for _ot in ("oco","conditional"):
+                    for _ot in ("oco","conditional","trigger"):
                         _algos_q += self.client.request(
                             "GET",
                             f"/api/v5/trade/orders-algo-pending?ordType={_ot}&instId={inst}",
@@ -4495,6 +4572,22 @@ class Engine:
                               "algo_count":_algo_n,"tp":meta.get("tp"),
                               "sl":meta.get("sl"),
                               "mark_px":p.get("markPx")})
+            if meta.get("quarantine") and not _held_pend and _algo_n==0 \
+                    and time.time()>=float(meta.get("quarantine_rehang_retry_ts") or 0):
+                # M3A-1.8隔离终局双通道:先重挂保护并核pending,
+                # 成立清隔离恢复利用率;不成立才强平(close-position兜底)。
+                meta["quarantine_rehang_retry_ts"]=time.time()+60
+                try:
+                    if self.place_algo_protection(inst, meta):
+                        meta.update(quarantine=False,naked=False,
+                                    protection_failed=False)
+                        meta.pop("quarantine_reason",None)
+                        self.log({"action":"quarantine_cleared_rehang_verified",
+                                  "inst":inst,"plan":meta.get("plan"),
+                                  "tp":meta.get("tp"),"sl":meta.get("sl")})
+                except Exception as _e3:
+                    self.log({"action":"quarantine_rehang_failed","inst":inst,
+                              "error":str(_e3)[:120]})
             if quarantine_force_close_due(meta, _held_pend,
                                           self._is_blacklisted(inst)):
                 meta["quarantine"] = True

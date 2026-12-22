@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.28"
+ENGINE_VERSION = "M2-2.29"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,14 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.29停机版(用户2026-12-22 10:58明确下令全部停止、平仓)。
+# 不变量:STOP_ALL恒True,启动/每轮取消全部algo保护、全平南北所有
+# live仓(含未跟踪孤儿),恒停开(open_new/_open_plan/open_position
+# 三闸),不管理/不加仓/不落袋;pending/history入账保留继续对账,
+# snapshot恒stopped=True/paused_open=True/close_only=True。平仓失败
+# 保留跟踪30秒后重试,绝不假平清账。恢复交易须新版本显式解除。
+STOP_ALL = True
+STOP_REASON = "user_order_stop_all_2026-12-22"
 # M2-2.28闪开闪平/亏损冷却满额重开(10:34巡检:北NEAR10:30:19
 # 开空25x保证金114.92,1m_mom+0.00093逆空,2秒crash_de_risk
 # 浮亏-11.97破线11.51,6秒平仓入账-4.1881真实费2.8791占69%;
@@ -1506,8 +1514,12 @@ class Engine:
         self._cache_lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._scan_cache = (0, [])
-        self.paused_open = False      # GUI: 暂停开仓
-        self.close_only = False       # GUI: 只平仓模式
+        self.paused_open = True       # M2-2.29停机:恒停开
+        self.close_only = True        # M2-2.29停机:只平仓
+        self.stopped = True
+        self.st["stopped"] = True
+        self.st.setdefault("stopped_at", now_iso())
+        self.st["stop_reason"] = STOP_REASON
         self.running = False
         self._stop = threading.Event()
         self.last_snapshot = None
@@ -1951,7 +1963,7 @@ class Engine:
             self.log({"action": "orphan_adopted", "inst": inst, "plan": plan,
                       "side": side, "quarantine": _quarantine,
                       "pending_reason": (_pend or {}).get("reason")})
-            if not _quarantine:
+            if not _quarantine and not STOP_ALL:
                 self.ensure_protection(inst)   # 残仓 tp/sl 为空必须补保护
             # M2-2.19隔离孤儿是强平对象,不补algo保护:反复收养叠保护单
             # 只增干扰,断循环靠close验证失败保留跟踪不再drop/re-adopt
@@ -2326,7 +2338,7 @@ class Engine:
             # 先撤旧algo再挂新,防双保护单;撤失败不挂新并记录
             try:
                 algos = []
-                for ot in ("oco", "conditional"):
+                for ot in ("oco", "conditional", "trigger", "move_order_stop"):
                     algos += self.client.request(
                         "GET", f"/api/v5/trade/orders-algo-pending?ordType={ot}&instId={inst}",
                         private=True) or []
@@ -2429,6 +2441,9 @@ class Engine:
 
     def open_position(self, plan_name, sig, margin, leverage):
         inst, side = sig["inst"], sig["side"]
+        if STOP_ALL:  # M2-2.29停机终闸,任何路径不得开仓
+            self.log({"action": "open_skip_stopped", "plan": plan_name, "inst": inst})
+            return False
         if self._is_blacklisted(inst):  # M2-2.6下单入口终闸,任何路径不得绕过拉黑
             self.log({"action": "open_skip_blacklisted", "plan": plan_name, "inst": inst})
             return False
@@ -3566,6 +3581,10 @@ class Engine:
         return diag
 
     def open_new(self, live_by, deadline_ts):
+        if STOP_ALL:
+            for _pn in ("nantianmen", "beitianmen"):
+                self._open_idle_diag(_pn, "stopped_user_order")
+            return
         # 南北两条线并行跑，互不抢周期预算
         deadline_ts = max(deadline_ts, time.time() + 60)
         from concurrent.futures import ThreadPoolExecutor
@@ -4184,7 +4203,9 @@ class Engine:
                                    "opened_at": q.get("opened_at"),
                                    "attempts": q.get("attempts", 0),
                                    "held": bool(q.get("held_alerted"))}
-                                  for q in self.st["pending_realized"][:30]], "paused_open": self.paused_open, "close_only": self.close_only, "running": self.running,
+                                  for q in self.st["pending_realized"][:30]], "paused_open": True, "close_only": True, "stopped": True,
+                "stop_reason": STOP_REASON, "stopped_at": self.st.get("stopped_at"),
+                "running": self.running,
                 "plans": plans,
                 "open_diag": getattr(self, "_open_diag", None) or self.st.get("open_diag") or {},
                 "scan_top": self._scan_cache[1][:8],
@@ -4285,13 +4306,18 @@ class Engine:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
                 self._stage("reconcile_missing", self.reconcile_missing, live_by)
                 # M2-2.1重启盲区:首轮优先风险扫描(收紧存量SL)再管理/开仓
-                self._stage("tighten_existing_protection", self.tighten_existing_protection, live_by)
-                self._stage("manage_positions", self.manage_positions, live_by)
-                self._stage("enforce_fail_lines", self._enforce_fail_lines, live_by)
-                if self.close_only:
-                    self._stage("close_all", self.close_all, live_by)
-                elif not self.paused_open:
-                    self._stage("open_new", self.open_new, live_by, deadline_ts)
+                if STOP_ALL:
+                    # M2-2.29停机:只撤保护全平+pending入账(上方history),
+                    # 不收紧/管理/加仓/落袋/开仓。
+                    self._stage("stop_all_close", self._stop_all_close, live_by)
+                else:
+                    self._stage("tighten_existing_protection", self.tighten_existing_protection, live_by)
+                    self._stage("manage_positions", self.manage_positions, live_by)
+                    self._stage("enforce_fail_lines", self._enforce_fail_lines, live_by)
+                    if self.close_only:
+                        self._stage("close_all", self.close_all, live_by)
+                    elif not self.paused_open:
+                        self._stage("open_new", self.open_new, live_by, deadline_ts)
         except Exception as e:
             self.errors.append({"stage": "cycle", "error": str(e)[:200]})
             self.log({"action": "cycle_error", "error": str(e)[:200]})
@@ -4409,6 +4435,70 @@ class Engine:
                   "south_initial":150,"north_initial":1000})
         self.store.save(self.st)
         return True
+    def _stop_all_close(self, live_by):
+        """M2-2.29停机全平:live全量(含孤儿)撤保护后市价全平。
+        close_position中央闸排pending入账;失败保留跟踪30s重试。"""
+        self.st["stopped"] = True; self.st["stop_reason"] = STOP_REASON
+        self.st.setdefault("stopped_at", now_iso())
+        retry = self.st.setdefault("stop_retry_until", {})
+        for inst, p in list(live_by.items()):
+            if time.time() < float(retry.get(inst, 0)):
+                continue
+            meta = self.st["positions"].get(inst)
+            if not meta:  # 孤儿:建跟踪身份供pending归属,不补保护
+                coin = inst.split("-")[0]
+                _pend = next((q for q in self.st.get("pending_realized") or []
+                              if q.get("inst") == inst and not q.get("partial")), None)
+                plan = (_pend or {}).get("plan") or (
+                    "nantianmen" if coin in NAN_COINS else "beitianmen")
+                side = p.get("posSide") if p.get("posSide") in ("long", "short") else (
+                    "long" if float(p.get("pos") or 0) > 0 else "short")
+                meta = {"plan": plan, "side": side,
+                        "price": float(p.get("avgPx") or 0),
+                        "entry": float(p.get("avgPx") or 0),
+                        "sz": abs(float(p.get("pos") or 0)),
+                        "margin_est": float(p.get("margin") or 0),
+                        "notional": float(p.get("notionalUsd") or 0),
+                        "leverage": int(float(p.get("lever") or 25)),
+                        "opened_at": (_pend or {}).get("opened_at") or now_iso(),
+                        "adopted": True, "quarantine": True}
+                self.st["positions"][inst] = meta
+                self.log({"action": "stop_orphan_adopted_for_close",
+                          "inst": inst, "plan": plan, "side": side})
+            try:
+                self.cancel_pending_algos(inst, "user_stop_all")
+                self.close_position(inst, meta, "user_stop_close_all",
+                                    abs(float(p.get("pos") or 0)))
+                self.ledger.queue(inst, meta,
+                                  est_pnl=float(p.get("upl") or 0),
+                                  reason="user_stop_close_all")
+                self.drop_tracking(inst); live_by.pop(inst, None)
+                retry.pop(inst, None)
+                self.log({"action": "stop_position_closed", "inst": inst,
+                          "plan": meta.get("plan")})
+            except OkxError as e:
+                if "51169" in str(e):
+                    self.ledger.queue(inst, meta, est_pnl=None,
+                                      reason="user_stop_close_all_51169",
+                                      close_sz=abs(float(p.get("pos") or 0)) or None)
+                    self.drop_tracking(inst); live_by.pop(inst, None)
+                    retry.pop(inst, None)
+                else:
+                    retry[inst] = time.time() + 30
+                    self.errors.append({"inst": inst, "error": str(e)[:150]})
+                    self.log({"action": "stop_close_failed_retry", "inst": inst,
+                              "plan": meta.get("plan"), "error": str(e)[:150],
+                              "retry_s": 30})
+            except Exception as e:
+                retry[inst] = time.time() + 30
+                self.errors.append({"inst": inst, "error": str(e)[:150]})
+                self.log({"action": "stop_close_failed_retry", "inst": inst,
+                          "plan": meta.get("plan"), "error": str(e)[:150],
+                          "retry_s": 30})
+        if not live_by and not self.st.get("stop_all_closed_logged"):
+            self.st["stop_all_closed_logged"] = True
+            self.log({"action": "stop_all_positions_closed",
+                      "pending_realized": len(self.st.get("pending_realized") or [])})
     def close_all(self, live_by):
         for inst, meta in list(self.st["positions"].items()):
             p = live_by.get(inst)

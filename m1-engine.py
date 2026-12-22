@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.4"
+ENGINE_VERSION = "M3A-1.5"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -169,22 +169,32 @@ def plan_coins_whitelist10(plan_coins):
 M3_MAX_POSITIONS = 3
 M3_MAX_CORE = 2
 M3_MAX_PROBE = 1
-# M3A-1.4用户2026-12-22 13:45下令加仓滚起来达50%利用率:
-# 保证金占用目标100U/200(原19.11U/9.6%)。风险帽放大5倍
-# 核心15/探针7.5/总30,跳空压力定额不变(名义仍按stress_rate
-# 反推,帽放大不改压力距);梯度160/155/150与裸仓隔离停开不变,
-# 裸仓未清恒不加仓。存量仓利用率补仓滚至目标(见manage循环)。
-M3_CORE_RISK = 15.0
-M3_PROBE_RISK = 7.5
-M3_TOTAL_RISK = 30.0
-M3_MARGIN_TARGET_PCT = 0.50
+# M3A-1.5用户2026-12-22 13:47下令200全部利用:太保守,止盈触发
+# 只赚约1U到不了230。保证金利用率目标95%(190U/200,原19.11U),
+# 风险帽在1.4基础上再放大2倍核心30/探针15/总60,跳空压力定额
+# 不变(名义仍按stress_rate反推,帽放大不改压力距);止盈距放大
+# (见m3_tp_pct:3.5xSL/地板1.2%/4ATR,原1.8xSL/0.6%),落袋门槛
+# 抬高让赢家跑;梯度160降仓/155停开/150全平与裸仓隔离停开
+# 不变,裸仓未清恒不加仓。存量仓利用率补仓滚至目标(manage循环)。
+M3_CORE_RISK = 30.0
+M3_PROBE_RISK = 15.0
+M3_TOTAL_RISK = 60.0
+M3_MARGIN_TARGET_PCT = 0.95
+M3_TP_SL_MULT = 3.5
+M3_TP_FLOOR_PCT = 0.012
+M3_TP_ATR_MULT = 4.0
+def m3_tp_pct(sl_pct, atr_pct=0):
+    """止盈距全路径共用(开仓attach/补挂重算/孤儿补保护同口径,
+    防保护重算把止盈缩回1U级):max(3.5xSL,1.2%,4ATR)。"""
+    return max(float(sl_pct or 0) * M3_TP_SL_MULT, M3_TP_FLOOR_PCT,
+               float(atr_pct or 0) * M3_TP_ATR_MULT)
 def m3_utilization_terms(total_margin, equity):
     eq=float(equity or 0); used=float(total_margin or 0)
     target=eq*M3_MARGIN_TARGET_PCT
     return {"target_margin":round(target,4),"used_margin":round(used,4),
             "gap_margin":round(max(0.0,target-used),4),
             "utilization":round(used/eq,4) if eq else 0.0}
-M3_FEE_1H_REAL_CAP = 2.0
+M3_FEE_1H_REAL_CAP = 8.0  # 1.5名义放大后往返费同步放大,2U闸会卡死利用率
 # 2026-12-22 24:00 Asia/Shanghai == 2026-12-23 00:00 +08:00
 M3_DEADLINE_ISO = "2026-12-23T00:00:00+08:00"
 M3_DEADLINE_TS = datetime.datetime(
@@ -430,10 +440,10 @@ NAN_COINS.update(MAJOR_COINS)
 # 仅供旧纯函数回归,运行路径恒禁用/零仓(snapshot/equity/open闸)。
 PLANS["nantianmen"].update(initial=M3_INITIAL, target=M3_TARGET,
     fail_line=M3_FAIL_LINE, max_positions=M3_MAX_POSITIONS,
-    coins=list(M3_WHITELIST), budget_floor=120, deploy_pct=0.55,
-    max_margin=80, add_cap=80, leverage=35, strong_leverage=35,
-    open_cap_hour=16, pocket_quarter_pct=0.12, pocket_min_peak=1.5,
-    hard_cut_usdt=6.0, hard_cut_pct=0.20)
+    coins=list(M3_WHITELIST), budget_floor=190, deploy_pct=0.95,
+    max_margin=120, add_cap=120, leverage=35, strong_leverage=35,
+    open_cap_hour=16, pocket_quarter_pct=0.25, pocket_min_peak=6.0,
+    hard_cut_usdt=20.0, hard_cut_pct=0.20, same_dir_cap=0.95, risk_pct=0.15)
 NAN_COINS.clear(); NAN_COINS.update(M3_WHITELIST)
 
 # M1-1.7 动态扫盘（用户2026-12-21指出：北仓固定池来回打、扫盘没扫全市场；
@@ -927,7 +937,7 @@ def south_opportunity_coins(scan, slots):
 def notional_cap_for(plan_name, coin=None):
     """单仓名义帽全路径共用:南1400/北3000,南大币700。"""
     if plan_name == "nantianmen" and coin in MAJOR_COINS:
-        return 1750.0
+        return 3500.0
     plan = PLANS[plan_name]
     return float(plan["max_margin"]) * float(plan["leverage"])
 
@@ -954,7 +964,7 @@ def strong_add_terms(margin, leverage, plan_name, coin=None,
         return 0.0, False
     # live名义与margin*lev取大者防meta滞后低估敞口
     eff_margin = max(margin, float(current_notional or 0) / lev)
-    margin_cap = 60.0 if (plan_name == "nantianmen"
+    margin_cap = 90.0 if (plan_name == "nantianmen"
                           and coin in MAJOR_COINS) else float(PLANS[plan_name]["add_cap"])
     room = min(margin_cap - eff_margin,
                notional_cap_for(plan_name, coin) / lev - eff_margin)
@@ -1193,7 +1203,7 @@ def m3_equity_band(equity):
     return "normal"
 
 def m3_risk_budget(kind, equity=None):
-    """单笔最大亏损帽:核心15U/探针7.5U;220守利润与160降仓减半。"""
+    """单笔最大亏损帽:核心30U/探针15U;220守利润与160降仓减半。"""
     base = M3_CORE_RISK if kind == "core" else M3_PROBE_RISK
     band = m3_equity_band(equity) if equity is not None else "normal"
     if band in ("protect", "derisk"):
@@ -1269,7 +1279,7 @@ def m3_slot_terms(positions, kind):
     return True, "", counts
 
 def m3_sizing(coin, sig, positions, equity=None):
-    """压力反推名义额:名义*stress_rate<=单笔帽且总压力风险<=30U。
+    """压力反推名义额:名义*stress_rate<=单笔帽且总压力风险<=60U。
     planned_risk仍为SL口径(硬砍线/隔离容差基准),stress_risk为
     预算口径。开仓/轮动/探针共用;加仓m3_add_terms同口径。"""
     sig = sig or {}
@@ -2031,7 +2041,7 @@ def major_south_caps(sig):
     杠杆封顶35不用50档:大币波动低靠高杠杆凑收益=把硬砍距离压到
     噪声内;名义700为南普通帽1400之半,保证金25<普通40。"""
     coin = str(sig.get("inst") or "").split("-")[0]
-    return (35, 60.0, 1750.0) if coin in MAJOR_COINS else None
+    return (35, 90.0, 3500.0) if coin in MAJOR_COINS else None
 
 
 def crash_de_risk_candidates(rows):
@@ -3622,7 +3632,7 @@ class Engine:
         if not px:
             return False
         tick = float(self.instrument(inst)["tickSz"])
-        tp, sl = rebuild_tp_sl(meta["side"], px, 0.006, min(0.0045, 0.25/max(1,int(meta.get("leverage") or 25))), tick)
+        tp, sl = rebuild_tp_sl(meta["side"], px, m3_tp_pct(min(0.0045, 0.25/max(1,int(meta.get("leverage") or 25))), meta.get("atr_pct")), min(0.0045, 0.25/max(1,int(meta.get("leverage") or 25))), tick)
         if self.st.get("breakeven_done", {}).get(inst):
             # M2-2.23已保本仓补保护恒不越净保本线重建更差SL
             _be = breakeven_sl_price(meta.get("price") or meta.get("entry"),
@@ -3719,8 +3729,7 @@ class Engine:
                 _mark=float(_live[0].get("markPx") or 0) or self.mark_px(inst)
                 if _avg>0:
                     _sl_pct=float(meta.get("m3_sl_pct") or 0.0045)
-                    _tp_pct=max(_sl_pct*1.8,0.006,
-                                float(meta.get("atr_pct") or 0)*1.5)
+                    _tp_pct=m3_tp_pct(_sl_pct, meta.get("atr_pct"))
                     _tick=float(self.instrument(inst)["tickSz"])
                     _tp,_sl=protection_prices_live(meta["side"],_avg,_mark,
                                                   _tp_pct,_sl_pct,_tick)
@@ -3752,7 +3761,7 @@ class Engine:
             try:
                 px = self.mark_px(inst) or float(meta.get("price") or 0)
                 if px and allow_loosen:
-                    tp, sl = rebuild_tp_sl(meta["side"], px, 0.012, min(0.009, 0.25/max(1,int(meta.get("leverage") or 25))), tick)
+                    tp, sl = rebuild_tp_sl(meta["side"], px, 0.024, min(0.009, 0.25/max(1,int(meta.get("leverage") or 25))), tick)
                     # M2-2.23重试放宽恒不越净保本线:已保本仓重挂
                     # (partial/trim/add后)不得被现价重建打回毛保本下
                     _be = breakeven_sl_price(meta.get("price") or meta.get("entry"),
@@ -4022,7 +4031,7 @@ class Engine:
             return False
         plan = PLANS[plan_name]
         sl_pct = _m3["sl_pct"]  # M3 ATR止损距离(杠杆已反推封顶)
-        tp_pct = max(sl_pct * 1.8, 0.006, sig["atr_pct"] * plan["tp_atr_mult"])
+        tp_pct = m3_tp_pct(sl_pct, sig["atr_pct"])  # 1.5止盈放大,全路径同口径
         tp, sl = rebuild_tp_sl(side, price, tp_pct, sl_pct, tick)
         attach = {"attachAlgoClOrdId": cl_ord_id(plan_name, inst, side + "_tpsl"),
                   "tpTriggerPx": fmt(tp, tick), "tpOrdPx": "-1",
@@ -4759,7 +4768,7 @@ class Engine:
                         self.errors.append({"inst": inst,
                                             "error": str(e)[:120]})
             mode = "strong" if mom >= 0.0015 else "weak" if mom <= 0.0003 else "normal"
-            # M3A-1.4利用率补仓:总保证金<权益50%且正常带/无裸仓隔离/
+            # M3A-1.5利用率补仓:总保证金<权益95%且正常带/无裸仓隔离/
             # 本仓非隔离/浮亏不深(>-5%保证金)时,补仓滚至目标,单次
             # <=本仓保证金2倍,同币5分钟冷却防连环下单;风险帽终闸
             # m3_add_terms恒挡超帽。裸仓未清恒不加(先清DOT)。
@@ -4783,7 +4792,7 @@ class Engine:
             _guard_mode = fail_line_guard_terms(
                 self.equity(meta["plan"], live_by)[1], meta["plan"])[0]
             # M3加仓闸:仅正常带(160<eq<220)且费用闸/截止未触发,
-            # 加后整仓风险<=单笔帽且总风险<=30U。220守利润不放大。
+            # 加后整仓风险<=单笔帽且总风险<=60U。220守利润不放大。
             _m3_add_ok, _m3_add_max_notional, _m3_whole_risk = (True, 0.0, 0.0)
             if meta["plan"] == M3_PLAN:
                 _cur_notional0 = max(
@@ -4847,7 +4856,7 @@ class Engine:
                             meta["stress_risk"] = round(
                                 meta["notional"] * _sr, 4)
                         if _util_add:
-                            self.st.setdefault("util_add_until", {})[inst] = time.time() + 300
+                            self.st.setdefault("util_add_until", {})[inst] = time.time() + 120
                             self.log({"action": "utilization_add", "inst": inst,
                                       "plan": meta["plan"], "add_margin": add_margin,
                                       "margin_after": meta["margin_est"],
@@ -4894,7 +4903,7 @@ class Engine:
             _quarantined = bool(meta.get("quarantine") or self._is_blacklisted(inst)
                 or any(not q.get("partial") and q.get("inst") == inst
                        for q in self.st.get("pending_realized") or []))
-            _pocket_pct = 0.06 if _band_now == "protect" else plan["pocket_quarter_pct"]
+            _pocket_pct = 0.12 if _band_now == "protect" else plan["pocket_quarter_pct"]
             if (not _quarantined and _pocket_net_ok and margin and upl >= margin * _pocket_pct
                     and not self.st["pocket_done"].get(inst)
                     and time.time() - float(meta.get("last_pocket_ts") or 0) >= 90):

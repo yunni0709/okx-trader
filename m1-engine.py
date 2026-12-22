@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.6"
+ENGINE_VERSION = "M3A-1.7"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -157,6 +157,31 @@ def naked_quarantine_items(positions):
                 "deviation_pct":meta.get("entry_deviation_pct"),
                 "paused_open":True})
     return out
+
+def protection_direction_valid(meta, mark_px):
+    """M3A-1.7隔离终局:保护价方向有效才算保护成立。
+    空:SL>mark且TP<mark;多:SL<mark且TP>mark。DOT sl0.57178>
+    mark0.554方向已正常,旧版无清隔离路径致强平/保护并行卡死。"""
+    try:
+        mark=float(mark_px or 0); tp=float(meta.get("tp") or 0)
+        sl=float(meta.get("sl") or 0)
+    except Exception:
+        return False
+    if mark<=0 or tp<=0 or sl<=0: return False
+    # 只验SL方向:TP已被mark穿过=止盈临近触发,不否定保护成立
+    if meta.get("side")=="short": return sl>mark
+    return sl<mark
+
+def clear_quarantine_if_protected(meta, mark_px, algo_count):
+    """algo pending真存在+保护方向有效恒清隔离终局,返回是否清。
+    查不到algo/方向无效恒不清,继续隔离强平。"""
+    if not meta.get("quarantine"): return False
+    if int(algo_count or 0)<=0: return False
+    if not protection_direction_valid(meta, mark_px): return False
+    meta.update(quarantine=False, naked=False, protection_failed=False,
+                protection_verified=True, quarantine_cleared_at=now_iso())
+    meta.pop("quarantine_close_retry_ts", None)
+    return True
 
 def add_rotate_blocked(positions, paused_open=False, meta=None):
     """M3A-1.6不变量:任一隔离仓或paused_open时,strong_add/
@@ -4449,6 +4474,27 @@ class Engine:
             # 平live余量:成功不新排pending(held那笔等history入账,
             # 防双记),失败保留跟踪60s重试,51169清跟踪留pending。
             _held_pend = held_full_pending(self.st, inst)
+            # M3A-1.7隔离终局优先:保护单已真挂上(algo pending存在+
+            # 方向有效)恒清隔离恢复正常管理/利用率滚动,不再与强平
+            # 并行自相矛盾卡死(DOT强平8次零成交+paused挡补仓)。
+            if meta.get("quarantine") and not _held_pend:
+                try:
+                    _algos_q=[]
+                    for _ot in ("oco","conditional"):
+                        _algos_q += self.client.request(
+                            "GET",
+                            f"/api/v5/trade/orders-algo-pending?ordType={_ot}&instId={inst}",
+                            private=True) or []
+                    _algo_n=sum(1 for a in _algos_q if a.get("algoId"))
+                except Exception:
+                    _algo_n=0
+                if clear_quarantine_if_protected(
+                        meta, float(p.get("markPx") or 0), _algo_n):
+                    self.log({"action":"quarantine_cleared_protection_verified",
+                              "inst":inst,"plan":meta.get("plan"),
+                              "algo_count":_algo_n,"tp":meta.get("tp"),
+                              "sl":meta.get("sl"),
+                              "mark_px":p.get("markPx")})
             if quarantine_force_close_due(meta, _held_pend,
                                           self._is_blacklisted(inst)):
                 meta["quarantine"] = True

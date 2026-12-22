@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.29"
+ENGINE_VERSION = "M2-2.30"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -32,6 +32,27 @@ _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地u
 # 保留跟踪30秒后重试,绝不假平清账。恢复交易须新版本显式解除。
 STOP_ALL = True
 STOP_REASON = "user_order_stop_all_2026-12-22"
+# M2-2.30一键全平停开(用户2026-12-22 11:00下令:叫停时操控电脑
+# 点按钮全平,不等版本更新)。根源:停机只能靠推新版本,更新通道
+# 最快也要分钟级且只换engine单文件,GUI按钮根本不在更新通道内。
+# 不变量:①本地控制文件control.json(HERE目录)为命令通道,GUI红
+# 按钮/一键bat/云泥写文件任一入口,引擎每轮开始+轮间等待0.5秒
+# 轮询即时响应,取消保护全平含孤儿、恒停开、pending保留入账;
+# ②control_stop持久化state+control文件双存,重启仍停;③resume
+# 只解除control_stop,绝不解除STOP_ALL硬停机;④命令带ts+nonce,
+# 已消费nonce不重放,坏文件只记日志不崩引擎不误停。
+CONTROL_FILENAME = "control.json"
+CONTROL_STOP_ACTION = "stop_all_close"
+CONTROL_RESUME_ACTION = "resume"
+
+def write_control_command(action, source="gui_button", path=None):
+    """写本地控制命令(GUI按钮/bat同格式)。原子写防引擎读半截。"""
+    import uuid
+    path = path or os.path.join(HERE, CONTROL_FILENAME)
+    cmd = {"action": action, "ts": time.time(), "source": source,
+           "nonce": uuid.uuid4().hex}
+    atomic_write_json(path, cmd)
+    return cmd
 # M2-2.28闪开闪平/亏损冷却满额重开(10:34巡检:北NEAR10:30:19
 # 开空25x保证金114.92,1m_mom+0.00093逆空,2秒crash_de_risk
 # 浮亏-11.97破线11.51,6秒平仓入账-4.1881真实费2.8791占69%;
@@ -1520,11 +1541,90 @@ class Engine:
         self.st["stopped"] = True
         self.st.setdefault("stopped_at", now_iso())
         self.st["stop_reason"] = STOP_REASON
+        # M2-2.30一键全平控制通道:state持久化+control.json双存
+        self.control_path = os.path.join(HERE, CONTROL_FILENAME)
+        self.control_stop = bool(self.st.get("control_stop"))
+        self._control_mtime = 0.0
+        self._poll_control()  # 启动即读:停机命令跨重启不丢
         self.running = False
         self._stop = threading.Event()
         self.last_snapshot = None
         self.updater = Updater(cfg.update_url, os.path.abspath(__file__), self.log,
                                getattr(cfg, "update_check_seconds", 60))
+
+    def _stop_active(self):
+        """有效停机=硬停机STOP_ALL或一键控制停机,任一成立恒停开全平。"""
+        return bool(STOP_ALL or getattr(self, "control_stop", False))
+
+    def request_stop_all(self, source="gui_button"):
+        """GUI按钮同进程直达:写control文件(跨重启)+立即置位本轮响应。"""
+        try:
+            cmd = write_control_command(CONTROL_STOP_ACTION, source,
+                                        getattr(self, "control_path", None))
+        except Exception as e:
+            cmd = {"action": CONTROL_STOP_ACTION, "source": source}
+            self.log({"action": "control_write_failed", "error": str(e)[:150]})
+        self._apply_control_stop(source, cmd.get("nonce"))
+        return True
+
+    def _apply_control_stop(self, source, nonce=None):
+        if nonce:
+            self.st["control_consumed_nonce"] = nonce
+        if getattr(self, "control_stop", False):
+            return False
+        self.control_stop = True
+        self.st["control_stop"] = True
+        self.st["control_stop_source"] = source
+        self.st["control_stop_at"] = now_iso()
+        self.st["stopped"] = True
+        self.st.setdefault("stopped_at", now_iso())
+        self.paused_open = True; self.close_only = True; self.stopped = True
+        self.log({"action": "control_stop_all_received", "source": source,
+                  "stop_reason": "one_click_stop_all"})
+        return True
+
+    def _poll_control(self):
+        """每轮开始+轮间等待轮询control.json;坏文件只记日志不误停。"""
+        path = getattr(self, "control_path", None) or os.path.join(HERE, CONTROL_FILENAME)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return False
+        if mtime <= getattr(self, "_control_mtime", 0.0):
+            return False
+        self._control_mtime = mtime
+        try:
+            with open(path, encoding="utf-8") as f:
+                cmd = json.load(f)
+        except Exception as e:
+            self.log({"action": "control_file_invalid", "error": str(e)[:150]})
+            return False
+        if not isinstance(cmd, dict):
+            self.log({"action": "control_file_invalid", "error": "not dict"})
+            return False
+        nonce = cmd.get("nonce")
+        if nonce and nonce == self.st.get("control_consumed_nonce"):
+            return False  # 已消费不重放
+        action = cmd.get("action")
+        if action == CONTROL_STOP_ACTION:
+            return self._apply_control_stop(cmd.get("source") or "control_file", nonce)
+        if action == CONTROL_RESUME_ACTION:
+            if nonce:
+                self.st["control_consumed_nonce"] = nonce
+            if STOP_ALL:  # resume绝不解除硬停机
+                self.log({"action": "control_resume_ignored_stop_all",
+                          "source": cmd.get("source")})
+                return False
+            if getattr(self, "control_stop", False):
+                self.control_stop = False
+                self.st["control_stop"] = False
+                self.paused_open = False; self.close_only = False
+                self.stopped = False; self.st["stopped"] = False
+                self.log({"action": "control_resumed", "source": cmd.get("source")})
+                return True
+            return False
+        self.log({"action": "control_action_unknown", "control_action": str(action)[:50]})
+        return False
 
     # 带inst的交易动作行(真实资金变动):必须带plan与fee。诊断/跳过类
     # 行不在此列,避免给无资金变动的行伪造fee=0污染空间明细。
@@ -1963,7 +2063,7 @@ class Engine:
             self.log({"action": "orphan_adopted", "inst": inst, "plan": plan,
                       "side": side, "quarantine": _quarantine,
                       "pending_reason": (_pend or {}).get("reason")})
-            if not _quarantine and not STOP_ALL:
+            if not _quarantine and not self._stop_active():
                 self.ensure_protection(inst)   # 残仓 tp/sl 为空必须补保护
             # M2-2.19隔离孤儿是强平对象,不补algo保护:反复收养叠保护单
             # 只增干扰,断循环靠close验证失败保留跟踪不再drop/re-adopt
@@ -2441,7 +2541,7 @@ class Engine:
 
     def open_position(self, plan_name, sig, margin, leverage):
         inst, side = sig["inst"], sig["side"]
-        if STOP_ALL:  # M2-2.29停机终闸,任何路径不得开仓
+        if self._stop_active():  # M2-2.29/2.30停机终闸,任何路径不得开仓
             self.log({"action": "open_skip_stopped", "plan": plan_name, "inst": inst})
             return False
         if self._is_blacklisted(inst):  # M2-2.6下单入口终闸,任何路径不得绕过拉黑
@@ -3581,7 +3681,7 @@ class Engine:
         return diag
 
     def open_new(self, live_by, deadline_ts):
-        if STOP_ALL:
+        if self._stop_active():
             for _pn in ("nantianmen", "beitianmen"):
                 self._open_idle_diag(_pn, "stopped_user_order")
             return
@@ -4203,8 +4303,15 @@ class Engine:
                                    "opened_at": q.get("opened_at"),
                                    "attempts": q.get("attempts", 0),
                                    "held": bool(q.get("held_alerted"))}
-                                  for q in self.st["pending_realized"][:30]], "paused_open": True, "close_only": True, "stopped": True,
-                "stop_reason": STOP_REASON, "stopped_at": self.st.get("stopped_at"),
+                                  for q in self.st["pending_realized"][:30]],
+                "paused_open": bool(self._stop_active() or getattr(self, "paused_open", False)),
+                "close_only": bool(self._stop_active() or getattr(self, "close_only", False)),
+                "stopped": bool(self._stop_active()),
+                "control_stop": bool(getattr(self, "control_stop", False)),
+                "control_stop_source": self.st.get("control_stop_source"),
+                "stop_reason": STOP_REASON if STOP_ALL else (
+                    "one_click_stop_all" if getattr(self, "control_stop", False) else None),
+                "stopped_at": self.st.get("stopped_at"),
                 "running": self.running,
                 "plans": plans,
                 "open_diag": getattr(self, "_open_diag", None) or self.st.get("open_diag") or {},
@@ -4226,6 +4333,7 @@ class Engine:
             return None
 
     def cycle(self):
+        self._poll_control()  # M2-2.30一键停机每轮开始即时响应
         started = time.monotonic()
         deadline_ts = time.time() + CYCLE_BUDGET_S
         self.errors = []
@@ -4306,8 +4414,8 @@ class Engine:
                         self.errors.append({"stage": "history", "error": str(e)[:150]})
                 self._stage("reconcile_missing", self.reconcile_missing, live_by)
                 # M2-2.1重启盲区:首轮优先风险扫描(收紧存量SL)再管理/开仓
-                if STOP_ALL:
-                    # M2-2.29停机:只撤保护全平+pending入账(上方history),
+                if self._stop_active():
+                    # M2-2.29/2.30停机:只撤保护全平+pending入账(上方history),
                     # 不收紧/管理/加仓/落袋/开仓。
                     self._stage("stop_all_close", self._stop_all_close, live_by)
                 else:
@@ -4438,7 +4546,8 @@ class Engine:
     def _stop_all_close(self, live_by):
         """M2-2.29停机全平:live全量(含孤儿)撤保护后市价全平。
         close_position中央闸排pending入账;失败保留跟踪30s重试。"""
-        self.st["stopped"] = True; self.st["stop_reason"] = STOP_REASON
+        self.st["stopped"] = True
+        self.st["stop_reason"] = STOP_REASON if STOP_ALL else "one_click_stop_all"
         self.st.setdefault("stopped_at", now_iso())
         retry = self.st.setdefault("stop_retry_until", {})
         for inst, p in list(live_by.items()):
@@ -4522,5 +4631,11 @@ class Engine:
             if self.maybe_update():
                 self.running=False; return True
             elapsed=self.cycle()
-            self._stop.wait(max(0.5, self.cfg.scan_seconds-min(elapsed,self.cfg.scan_seconds)))
+            _wait = max(0.5, self.cfg.scan_seconds-min(elapsed,self.cfg.scan_seconds))
+            _waited = 0.0
+            while _waited < _wait and not self._stop.is_set():
+                # M2-2.30轮间0.5秒轮询control:一键停机不等下一轮扫描
+                if self._poll_control() and self._stop_active():
+                    break
+                self._stop.wait(min(0.5, _wait - _waited)); _waited += 0.5
         self.running=False; return False

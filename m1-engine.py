@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.11"
+ENGINE_VERSION = "M3A-1.12"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -1486,17 +1486,17 @@ def pocket_close_backoff_s(attempt):
 POCKET_UNFILLED_TERMINAL_ATTEMPTS = 3
 
 def ioc_close_px(mark_px, side, tick):
-    """部分平仓备用通道IOC限价:穿盘口0.3%保成交(M3A-1.11方向取整)。
-    平多卖出价低于mark、平空买入价高于mark。取整恒朝穿盘口方向
-    (买入ceil/卖出floor到tick),旧round最近取整在tick粗时可把
-    穿盘口价拉回mark内侧;穿幅恒>=max(0.3%,2tick),tick粗币种
-    (tick/mark>0.15%)0.3%不足一格时自动放大,恒真穿盘口。"""
+    """M3A-1.12 IOC限价恒贴live mark且不越price-limit带。
+    1.11强制穿mark0.3%方向错:DOT mark0.556穿价0.5577越max
+    buy0.555被51006拒(15:53:34第3次零成交live1927不变);
+    旧0.5407远低于mark也不成交。模拟盘限价带上限=mark,平空
+    买价恒<=mark向下取tick贴mark,平多卖价恒>=mark向上取tick;
+    再由clamp_ioc_px_to_limit钳入交易所带内。"""
     mark=Decimal(str(mark_px or 0)); tick=Decimal(str(tick or 0))
     if mark<=0: return 0.0
-    cross=max(mark*Decimal("0.003"), tick*2)
-    px=mark-cross if side=="long" else mark+cross
+    px=mark
     if tick>0:
-        rnd=ROUND_FLOOR if side=="long" else ROUND_CEILING
+        rnd=ROUND_FLOOR if side!="long" else ROUND_CEILING
         px=(px/tick).to_integral_value(rounding=rnd)*tick
     return float(px)
 
@@ -1512,6 +1512,47 @@ def ioc_mark_px(live_row, ticker_px):
         div=abs(tick_px-live)/live if tick_px>0 else None
         return live, "live_mark", div
     return tick_px, "ticker_last", None
+
+def parse_price_limit_error(text):
+    """M3A-1.12:解析51006 sMsg的max buy/min sell价格上限。
+    DOT 15:53 IOC px0.5577被拒:max buy 0.555<live mark0.556,
+    穿mark价本身越交易所价格限,恒拒单零成交。"""
+    t=str(text or "")
+    mb=re.search(r"max buy price:\s*([0-9.]+)",t)
+    ms=re.search(r"min sell price:\s*([0-9.]+)",t)
+    return (float(mb.group(1)) if mb else None,
+            float(ms.group(1)) if ms else None)
+
+def clamp_ioc_px_to_limit(px, side, buy_lmt, sell_lmt, tick):
+    """IOC价恒钳入交易所价格限内:平空买价<=buyLmt(向下取整tick),
+    平多卖价>=sellLmt(向上取整)。钳后可不穿mark,但这是交易所
+    允许的最优价,恒发单试成交,不发必拒的越限价。返回(px,clamped)。"""
+    px=float(px or 0); tick=float(tick or 0)
+    if px<=0: return px,False
+    if side!="long" and buy_lmt and px>float(buy_lmt):
+        v=Decimal(str(buy_lmt))
+        if tick>0:
+            tk=Decimal(str(tick)); v=(v/tk).to_integral_value(rounding=ROUND_FLOOR)*tk
+        return float(v),True
+    if side=="long" and sell_lmt and px<float(sell_lmt):
+        v=Decimal(str(sell_lmt))
+        if tick>0:
+            tk=Decimal(str(tick)); v=(v/tk).to_integral_value(rounding=ROUND_CEILING)*tk
+        return float(v),True
+    return px,False
+
+def _auto_confirm_strong_loss(h,item,st=None):
+    """M3A-1.12强证据超帽亏损自动终局:DOGE 15:37开15:37:57平
+    历史-12.7887(计划5.9251的2.16倍)强证据却隔离等人工至16:08,
+    pending积压挡重开/账本不对清。隔离原因唯一=超帽且其余身份/
+    时间/方向/均价全过+强证据+全平证据非False+posId在=真亏损,
+    恒自动入账终局(保守权益已扣,入账不重复扣);弱证据/错配/
+    round不符恒仍隔离待人工,NEAR误配类不放行。"""
+    if not h or not h.get("posId"): return False
+    if _booking_isolation_reason(h,item,st)!="loss_exceeds_planned_risk_tolerance":
+        return False
+    if _quarantine_evidence(h,item)!="strong": return False
+    return _full_close_evidence(h,(item or {}).get("close_sz")) is not False
 
 def algo_pending_total_sz(rows):
     """pending algo占用张数合计(reduce-only额度占用量)。"""
@@ -1801,7 +1842,8 @@ class SafeLedger(Ledger):
         hist_rows = list(hist_rows or [])
         for _q in self.st.get("pending_realized") or []:
             _qh = _q.get("quarantine_history")
-            if _qh and _exact_manual_approve(self.st, _q, _qh) and not any(
+            if _qh and (_exact_manual_approve(self.st, _q, _qh)
+                        or _auto_confirm_strong_loss(_qh, _q, self.st)) and not any(
                     h.get("instId") == _q.get("inst")
                     and _counted_key(h) == _counted_key(_qh)
                     for h in hist_rows):
@@ -1916,6 +1958,10 @@ class SafeLedger(Ledger):
             for h in hist_rows:
                 if h.get("instId") != item["inst"]:
                     continue
+                if _auto_confirm_strong_loss(h, item, self.st) \
+                        and not _hist_counted(counted, h, opened_ms):
+                    cand.append(h)  # M3A-1.12强证据超帽真亏损自动终局入账,已入账恒不重入
+                    continue
                 if _exact_manual_approve(self.st, item, h):
                     # M3-3.5:inst+posId精确匹配隔离行的人工批准恒
                     # 放行,覆盖counted已更正键/一切隔离原因/证据
@@ -1968,6 +2014,8 @@ class SafeLedger(Ledger):
                           "posId": h0.get("posId"), "match": "full_close_history",
                           "quarantine_approved_manual": bool(
                               item.get("booking_approved_manual")),
+                          "auto_confirmed_strong_loss": bool(
+                              _auto_confirm_strong_loss(h0, item, self.st)),
                           "manual_exact_pos_id": (
                               item.get("booking_approved_pos_id")
                               if _manual_cand else None),
@@ -3540,6 +3588,9 @@ class Engine:
                        "round":meta.get("round") or self.st.get("round"),
                        "price":meta.get("price")}
                 _iso_r = _booking_isolation_reason(h, _item, self.st)
+                if _iso_r and _auto_confirm_strong_loss(h, _item, self.st):
+                    rows.append(h)  # M3A-1.12强证据超帽真亏损直接入账终局,不隔离等人工
+                    continue
                 if _iso_r:
                     _has_appr = any(
                         d.get("decision") == "approve"
@@ -4712,22 +4763,56 @@ class Engine:
                 _mark,_mark_src,_mark_div=ioc_mark_px(_row,_ticker_px)
                 _tick=float(self.instrument(inst).get("tickSz") or 0)
                 _px=ioc_close_px(_mark,meta["side"],_tick)
-                # 发单前终闸:IOC价恒真穿live mark(买>mark/卖<mark),
-                # 不穿恒不发必死单,落日志判因(旧版0.54<0.556连发)。
-                _crosses=(_px>_mark if meta["side"]!="long" else 0<_px<_mark)
-                if _px>0 and not _crosses:
-                    self.log({"action":"close_partial_ioc_px_not_crossing",
+                # M3A-1.12价格限钳制:DOT mark0.556穿价0.5577越max
+                # buy0.555被51006拒。先查public/price-limit钳入限内;
+                # 查不到则51006时解析sMsg上限重试一次(见下except)。
+                _buy_lmt=_sell_lmt=None; _px_clamped=False
+                try:
+                    _pl=self.client.request("GET",
+                        f"/api/v5/public/price-limit?instId={inst}") or []
+                    if _pl:
+                        _buy_lmt=float(_pl[0].get("buyLmt") or 0) or None
+                        _sell_lmt=float(_pl[0].get("sellLmt") or 0) or None
+                except Exception:
+                    pass
+                _px,_px_clamped=clamp_ioc_px_to_limit(
+                    _px,meta["side"],_buy_lmt,_sell_lmt,_tick)
+                _crosses=(0<_px<=_mark+max(_tick,1e-12) if meta["side"]!="long"
+                          else _px>=_mark-max(_tick,1e-12)) and \
+                    abs(_px-_mark)<=max(_mark*0.003,_tick*2)
+                if _px>0 and not _crosses and not _px_clamped:
+                    self.log({"action":"close_partial_ioc_px_not_at_mark_band",
                               "inst":inst,"plan":meta["plan"],"reason":reason,
                               "sz":sz,"px":_px,"mark_px":_mark,
                               "mark_source":_mark_src,"ticker_px":_ticker_px,
                               "tick":_tick,"side":meta["side"]})
-                if _px>0 and _crosses:
+                if _px>0 and (_crosses or _px_clamped):
                     _ibody=self.order_body(inst,meta["side"],sz,
                                            reduce_only=True,
                                            plan_name=meta["plan"])
                     _px_sent=fmt(_px,_tick) if _tick else str(_px)
                     _ibody.update(ordType="ioc",px=_px_sent)
-                    _iresp=self._place_order(_ibody)
+                    try:
+                        _iresp=self._place_order(_ibody)
+                    except Exception as _pe:
+                        # 51006越价格限:解析sMsg上限钳价重试一次恒终局尝试
+                        _bl,_sl=parse_price_limit_error(str(_pe))
+                        if "51006" not in str(_pe) or not (_bl or _sl):
+                            raise
+                        _px2,_cl2=clamp_ioc_px_to_limit(
+                            _px,meta["side"],_bl,_sl,_tick)
+                        if not _cl2 or _px2<=0:
+                            raise
+                        _px=_px2; _px_clamped=True
+                        _buy_lmt=_bl or _buy_lmt; _sell_lmt=_sl or _sell_lmt
+                        _px_sent=fmt(_px,_tick) if _tick else str(_px)
+                        _ibody.update(px=_px_sent)
+                        self.log({"action":"close_partial_ioc_51006_clamp_retry",
+                                  "inst":inst,"plan":meta["plan"],
+                                  "reason":reason,"px":_px,"px_sent":_px_sent,
+                                  "buy_lmt":_buy_lmt,"sell_lmt":_sell_lmt,
+                                  "mark_px":_mark})
+                        _iresp=self._place_order(_ibody)
                     _ord_id=(_iresp[0] or {}).get("ordId") or _ord_id
                     for _try2 in range(3):
                         _after2=self.client.positions(inst)
@@ -4754,6 +4839,8 @@ class Engine:
                               "mark_source":_mark_src,
                               "ticker_px":_ticker_px,
                               "mark_divergence":_mark_div,"tick":_tick,
+                              "px_clamped_to_price_limit":_px_clamped,
+                              "buy_lmt":_buy_lmt,"sell_lmt":_sell_lmt,
                               "ord_id":_ord_id,
                               "order_state":_iostate.get("state"),
                               "order_px":_iostate.get("px"),

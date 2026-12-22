@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.9"
+ENGINE_VERSION = "M3A-1.10"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -1496,15 +1496,42 @@ def close_terms(pos_mode, side):
         return {"posSide": side}
     return {"reduceOnly": "true"}
 
-def close_position_body(inst, pos_mode, side, mgn_mode="isolated"):
-    """M3A-1.8全平备用通道body:OKX close-position端点按仓位
-    平全部并autoCxl自动撤algo,不受reduce-only额度/市价单被
-    canceled零成交影响(DOT强平10次canceled根源类)。long_short
-    带posSide,net不带。"""
-    body={"instId":inst,"mgnMode":mgn_mode or "isolated","autoCxl":"true"}
-    if pos_mode=="long_short_mode":
+def close_position_body(inst, pos_mode, side, mgn_mode="isolated",
+                        ccy=None, live_pos_side=None):
+    """M3A-1.10全平备用通道body,按OKX文档核对:instId/mgnMode必填;
+    posSide在long/short模式必填、net模式只能填net(显式带net,不靠
+    缓存posMode猜);ccy仅cross保证金必填(取live行ccy/报价币);
+    autoCxl为Boolean(旧版发字符串"true",DOT close-position被拒
+    候选根源,文档类型为bool)。live行posSide优先于缓存posMode:
+    缓存口径与账户实际模式不一致时以仓位真相为准。"""
+    body={"instId":inst,"mgnMode":mgn_mode or "isolated","autoCxl":True}
+    if live_pos_side in ("long","short"):
+        body["posSide"]=live_pos_side
+    elif pos_mode=="long_short_mode":
         body["posSide"]=side
+    else:
+        body["posSide"]="net"
+    if (mgn_mode or "isolated")=="cross":
+        body["ccy"]=ccy or inst.split("-")[1]
     return body
+
+def live_row_for_side(rows, side):
+    """单币live行按方向选行(M3A-1.10):long_short认posSide,net认
+    pos符号。旧版恒取rows[0],反向/异侧行在前会把活仓误判51169
+    或拿错mgnMode/sz。无匹配行返回None(方向无仓证据)。"""
+    rows=[r for r in rows or [] if float((r or {}).get("pos") or 0)!=0]
+    for r in rows:
+        if r.get("posSide") in ("long","short"):
+            if r["posSide"]==side:
+                return r
+        elif (float(r.get("pos") or 0)>0)==(side=="long"):
+            return r
+    return None
+
+def is_no_position_pending(q):
+    """误排的no_position_51169全平pending识别:live仍在时恒撤销
+    自愈,不得驱动隔离强平(M3A-1.10)。"""
+    return bool(q) and not q.get("partial") and "51169" in str(q.get("reason") or "")
 
 def algo_rows_present(rows):
     return any((r or {}).get("algoId") for r in rows or [])
@@ -3253,6 +3280,19 @@ class Engine:
             coin = inst.split("-")[0]
             _pend = next((q for q in self.st.get("pending_realized") or []
                           if q.get("inst") == inst and not q.get("partial")), None)
+            # M3A-1.10存量自愈:live仓与no_position_51169 pending并存
+            # =51169误判实锤(15:04 DOT确认关闭后15:05孤儿收养进隔离
+            # 强平)。恒撤销该pending、正常收养+补保护,绝不隔离强平;
+            # 真平仓意图pending(hard_cut等)仍隔离收口不变。
+            if is_no_position_pending(_pend):
+                self.st["pending_realized"] = [
+                    q for q in self.st.get("pending_realized") or []
+                    if not (q.get("inst")==inst and is_no_position_pending(q))]
+                self.log({"action":"orphan_adopt_healed_51169_pending",
+                          "inst":inst,"pending_reason":_pend.get("reason"),
+                          "live_sz":abs(float(p.get("pos") or 0)),
+                          "pos_side":p.get("posSide")})
+                _pend = None
             _quarantine = bool(_pend) or self._is_blacklisted(inst)
             plan = M3_PLAN  # M3单计划:孤儿恒归南仓槽位,北禁用零仓
             side = "long" if float(p.get("pos") or 0) > 0 else "short"
@@ -3621,16 +3661,100 @@ class Engine:
                   "plan": plan, "spec_cooldown_h": 24, **audit})
         return audit
 
+    def _single_live_row(self, inst, meta=None):
+        """单币live复查:返回(匹配方向行,全部行);查询异常返回
+        (None,None)与查空([],[])严格区分,异常恒不作无仓证据。"""
+        try:
+            rows = self.client.positions(inst) or []
+        except Exception as e:
+            self.log({"action":"live_recheck_query_failed","inst":inst,
+                      "error":str(e)[:150]})
+            return None, None
+        side = (meta or {}).get("side")
+        row = live_row_for_side(rows, side) if side else (
+            rows[0] if rows else None)
+        return row, rows
+
+    def _heal_live_51169(self, inst, meta, row, source):
+        """live仍在的51169误判自愈(M3A-1.10不变量):恒撤销同币
+        no_position_51169全平pending、清fallback/missing、meta以
+        live为准;保护核实成立(algo pending真存在)或重挂成功恒清
+        隔离/naked恢复正常管理,重挂失败保留隔离(真裸仓)但pending
+        误排仍撤销,不再以误排pending驱动强平。"""
+        _dropped = [q for q in self.st.get("pending_realized") or []
+                    if q.get("inst")==inst and is_no_position_pending(q)]
+        if _dropped:
+            self.st["pending_realized"] = [
+                q for q in self.st.get("pending_realized") or []
+                if not (q.get("inst")==inst and is_no_position_pending(q))]
+        meta.pop("fallback_no_position", None)
+        (self.st.get("missing_count") or {}).pop(inst, None)
+        if row:
+            meta["sz"] = abs(float(row.get("pos") or 0)) or meta.get("sz")
+            if row.get("posId"):
+                meta["pos_id"] = row["posId"]
+            if float(row.get("notionalUsd") or 0):
+                meta["notional"] = float(row["notionalUsd"])
+            if float(row.get("margin") or 0):
+                meta["margin_est"] = float(row["margin"])
+        _protected = False
+        try:
+            if meta.get("tp") and meta.get("sl") and \
+                    self._algo_pending_exists(inst):
+                meta.update(protection_verified=True, naked=False,
+                            protection_failed=False,
+                            protection_checked_ts=time.time())
+                _protected = True
+            elif meta.get("tp") and meta.get("sl"):
+                _protected = bool(self.place_algo_protection(inst, meta))
+            else:
+                _protected = bool(self.ensure_protection(inst))
+        except Exception as e:
+            self.log({"action":"heal_51169_protection_failed","inst":inst,
+                      "source":source,"error":str(e)[:150]})
+        if _protected:
+            meta.update(quarantine=False, naked=False,
+                        protection_failed=False)
+            meta.pop("quarantine_reason", None)
+            meta.pop("quarantine_close_retry_ts", None)
+        self.log({"action":"live_position_healed_51169","inst":inst,
+                  "plan":meta.get("plan"),"source":source,
+                  "live_sz":meta.get("sz"),
+                  "dropped_51169_pending":len(_dropped),
+                  "protection_verified":bool(_protected),
+                  "quarantine":bool(meta.get("quarantine"))})
+        return _protected
+
+    def _verify_no_position(self, inst, meta, reason):
+        """51169恒须单币live复查为空才确认关闭(M3A-1.10中央闸):
+        两次复查任一查到同向live恒自愈保留跟踪返回False;查询
+        异常恒保留跟踪(异常≠无仓);两次皆空才True。根源:旧版
+        本地合成51169(单次查空/落袋量>=live/异侧行在前)与交易所
+        方向51169被全调用方当无仓实锤清跟踪排pending。"""
+        for _try in range(2):
+            row, rows = self._single_live_row(inst, meta)
+            if rows is None:
+                return False
+            if row is not None:
+                self._heal_live_51169(inst, meta, row, reason)
+                return False
+            if _try == 0:
+                time.sleep(0.4)
+        return True
+
     def confirm_closed(self, inst, meta, reason, est_pnl=None):
         try:
             age = time.time() - datetime.datetime.fromisoformat(
                 meta.get("opened_at") or "").timestamp()
         except Exception:
             age = 9999
-        if age < 90 and "51169" in str(reason):
+        if 0 <= age < 90 and "51169" in str(reason):  # 负age=时钟不一致不挡复查确认
             self.log({"action": "open_unconfirmed_keep_tracking", "inst": inst,
                       "plan": meta.get("plan"), "age_s": round(age, 1)})
-            return
+            return False
+        if "51169" in str(reason) and not self._verify_no_position(
+                inst, meta, reason):
+            return False  # live仍在/复查异常:恒不清跟踪不排pending
         # M1真实数据口径：不推算盈亏，只排队等交易所平仓历史入账
         self.ledger.queue(inst, meta, est_pnl=None, reason=reason,
                           close_sz=float(meta.get("sz") or 0) or None)
@@ -3639,6 +3763,7 @@ class Engine:
         self.st["cooldown_until"][inst] = max(
             float(self.st["cooldown_until"].get(inst, 0)), time.time() + 30)
         self.drop_tracking(inst)
+        return True
 
     def drop_tracking(self, inst):
         self.st["positions"].pop(inst, None)
@@ -3773,11 +3898,29 @@ class Engine:
                 [{"instId": inst, "algoId": a["algoId"]} for a in rows],
                 private=True) or []
             bad = [r for r in resp if str((r or {}).get("sCode") or "") != "0"]
+            # M3A-1.10撤单受理≠额度释放:恒复查pending至空(3x0.4s)
+            # 才下平仓单。旧版撤后立即市价平,DOT全量OCO占用未释放
+            # 时reduce-only额度被占,市价/IOC连环canceled零成交,
+            # 重挂保护后下轮同竞态自我 perpetuate。残留恒落日志判因。
+            _remain_rows = rows
+            for _try in range(3):
+                _remain_rows = []
+                for ot in ("oco", "conditional", "trigger"):
+                    _remain_rows += [a for a in (self.client.request(
+                        "GET", f"/api/v5/trade/orders-algo-pending?ordType={ot}&instId={inst}",
+                        private=True) or []) if a.get("algoId")]
+                if not _remain_rows:
+                    break
+                if _try < 2:
+                    time.sleep(0.4)
             self.log({"action": "algo_cancelled_before_close", "inst": inst,
                       "reason": reason, "count": len(rows),
                       "algo_sz_total": total_sz,
                       "cancel_failed": len(bad),
-                      "s_codes": [str((r or {}).get("sCode")) for r in bad]})
+                      "s_codes": [str((r or {}).get("sCode")) for r in bad],
+                      "s_msgs": [str((r or {}).get("sMsg")) for r in bad],
+                      "remaining_algo_count": len(_remain_rows),
+                      "remaining_algo_sz": algo_pending_total_sz(_remain_rows)})
             return len(rows) - len(bad), total_sz
         except Exception as e:
             self.log({"action": "algo_cancel_before_close_failed",
@@ -3804,22 +3947,33 @@ class Engine:
         return False
 
     def _close_via_close_position(self, inst, meta, reason):
-        """全平备用:close-position端点,回执须sCode=0。"""
-        _mgn="isolated"
-        try:
-            _rows=self.client.positions(inst) or []
-            if _rows:
-                _mgn=_rows[0].get("mgnMode") or _mgn
-        except Exception:
-            pass
-        body=close_position_body(inst,self.client.pos_mode(),meta["side"],_mgn)
+        """全平备用:close-position端点,回执须sCode=0。参数恒以live
+        行真相为准(mgnMode/posSide/ccy),拒绝恒落body+sCode/sMsg
+        全字段判因(M3A-1.10,旧版只抛sMsg无从判缺字段)。"""
+        _row,_rows=self._single_live_row(inst,meta)
+        if _rows is not None and _row is None:
+            self.log({"action":"close_via_close_position_already_flat",
+                      "inst":inst,"reason":reason})
+            return []
+        _mgn=(_row or {}).get("mgnMode") or "isolated"
+        body=close_position_body(
+            inst,self.client.pos_mode(),meta["side"],_mgn,
+            ccy=(_row or {}).get("ccy"),
+            live_pos_side=(_row or {}).get("posSide"))
         resp=self.client.request("POST","/api/v5/trade/close-position",
                                  body,private=True) or []
         if not resp or str((resp[0] or {}).get("sCode") or "")!="0":
+            _r0=(resp[0] or {}) if resp else {}
+            self.log({"action":"close_via_close_position_rejected",
+                      "inst":inst,"reason":reason,"body":body,
+                      "s_code":_r0.get("sCode"),"s_msg":_r0.get("sMsg"),
+                      "resp":resp})
             raise OkxError("close_position_rejected",
-                           str((resp[0] or {}).get("sMsg") if resp else "empty"),resp)
+                           f"sCode={_r0.get('sCode')} sMsg={_r0.get('sMsg')} "
+                           f"body={body}",resp)
         self.log({"action":"close_via_close_position_ok","inst":inst,
-                  "reason":reason,"mgn_mode":_mgn})
+                  "reason":reason,"body":body,
+                  "s_code":(resp[0] or {}).get("sCode")})
         return resp
 
     def place_algo_protection(self, inst, meta, allow_loosen=True):
@@ -3975,7 +4129,10 @@ class Engine:
             self.st["cooldown_until"][inst] = max(
                 float(self.st["cooldown_until"].get(inst, 0)),
                 time.time() + 1800)
-            if "51169" in str(_ae):
+            if "51169" in str(_ae) and self._verify_no_position(
+                    inst, meta, "no_protection_abort_51169"):
+                # M3A-1.10:51169恒单币复查为空才排pending清跟踪;
+                # live仍在_verify已自愈,落入下方隔离强平(真裸仓)
                 self.ledger.queue(inst, meta, est_pnl=None,
                     reason="no_protection_abort",
                     close_sz=float(meta.get("sz") or 0) or None)
@@ -3984,7 +4141,7 @@ class Engine:
                           "plan": plan_name, "inst": inst, "side": side,
                           "cooldown_s": 1800, "realized_pnl": None,
                           "amount_status": "待对账",
-                          "close_evidence": "51169_no_position"})
+                          "close_evidence": "51169_no_position_verified"})
             else:
                 meta.update(quarantine=True,naked=True,
                     protection_failed=True,
@@ -4255,8 +4412,9 @@ class Engine:
                             self.st["cooldown_until"][inst] = max(
                                 float(self.st["cooldown_until"].get(inst, 0)),
                                 time.time() + 1800)
-                            if "51169" in str(_ae):
-                                # 仓已消失:恒排pending等history入账,不丢账
+                            if "51169" in str(_ae) and self._verify_no_position(
+                                    inst, meta, "no_protection_abort_51169"):
+                                # 仓已消失且复查为空:排pending等history
                                 self.ledger.queue(
                                     inst, meta, est_pnl=None,
                                     reason="no_protection_abort",
@@ -4267,7 +4425,7 @@ class Engine:
                                           "side": side, "cooldown_s": 1800,
                                           "realized_pnl": None,
                                           "amount_status": "待对账",
-                                          "close_evidence": "51169_no_position"})
+                                          "close_evidence": "51169_no_position_verified"})
                             else:
                                 # 平不掉:保留跟踪+隔离,manage强平退避重试
                                 meta.update(quarantine=True,naked=True,
@@ -4423,18 +4581,41 @@ class Engine:
         # M2-2.17平仓量恒<=live余量:单币复查真相,sz>余量钳到余量
         # (落袋后meta/live口径差不得把平仓单做成拒单);查无仓抛
         # 51169由调用方confirm_closed对账,不假装平掉排重复pending。
-        _actual = self.client.positions(inst)
-        if not _actual:
+        # M3A-1.10:恒按方向选live行+查空复查一次。旧版单次查空/
+        # rows[0]异侧即本地合成51169,调用方当无仓清跟踪排pending,
+        # 活仓变孤儿进隔离强平(15:04 DOT链路)。合成51169恒只是
+        # 待复查信号,confirm_closed中央闸再复查两次才确认关闭。
+        _row, _actual = self._single_live_row(inst, meta)
+        if _actual is not None and _row is None:
+            time.sleep(0.4)
+            _row, _actual = self._single_live_row(inst, meta)
+        if _actual is None:
+            raise OkxError("close_unfilled",
+                           "live recheck query failed, keep tracking", None)
+        if _row is None:
+            self.log({"action":"close_no_position_local_check","inst":inst,
+                      "plan":meta.get("plan"),"reason":reason,"sz":sz,
+                      "meta_side":meta.get("side"),
+                      "live_rows":[{"pos":r.get("pos"),
+                                    "posSide":r.get("posSide"),
+                                    "mgnMode":r.get("mgnMode")}
+                                   for r in _actual]})
             raise OkxError("51169", "no position to close", None)
-        _live_sz = abs(float(_actual[0].get("pos") or 0))
-        if _live_sz <= 0:
-            raise OkxError("51169", "no position to close", None)
+        _actual = [_row]
+        _live_sz = abs(float(_row.get("pos") or 0))
         if sz >= _live_sz and (reason.startswith("pocket")
                                or reason in ("notional_cap_trim",
                                              "fail_line_guard_trim")):
-            # 落袋/trim量>=live余量=余仓已消失或口径全错,按51169
-            # 全平对账,绝不把全平冒充落袋继续跟踪负余量
-            raise OkxError("51169", "partial close sz >= live remaining", None)
+            # 落袋/trim量>=live余量但live>0:是meta张数口径陈旧,
+            # 绝不是无仓。恒resync meta=live并抛专用码,落袋方按
+            # live重算close_sz短退避重试;旧版合成51169误清活仓。
+            meta["sz"] = _live_sz
+            self.log({"action":"partial_sz_ge_live_resync","inst":inst,
+                      "plan":meta.get("plan"),"reason":reason,
+                      "sz_requested":sz,"sz_live":_live_sz})
+            raise OkxError("partial_sz_ge_live",
+                           f"partial sz {sz} >= live {_live_sz}, resynced",
+                           None)
         if sz > _live_sz:
             self.log({"action": "close_sz_clamped_to_live", "inst": inst,
                       "plan": meta.get("plan"), "reason": reason,
@@ -4446,7 +4627,37 @@ class Engine:
         _order_ts = int(time.time() * 1000)
         _body = self.order_body(inst, meta["side"], sz, reduce_only=True,
                                 plan_name=meta["plan"])
-        _resp = self._place_order(_body)
+        try:
+            _resp = self._place_order(_body)
+        except Exception as _oe:
+            # 平仓前已撤algo:拒单恒先核live,活仓恒重挂保护不裸奔;
+            # 交易所51169但live仍在=方向/额度口径问题,恒转
+            # close_unfilled退避重试,绝不让调用方误判无仓清跟踪。
+            _rrow, _rrows = self._single_live_row(inst, meta)
+            self.log({"action":"close_order_rejected","inst":inst,
+                      "plan":meta.get("plan"),"reason":reason,"sz":sz,
+                      "body":_body,
+                      "s_code":getattr(_oe,"code",None),
+                      "error":str(_oe)[:250],
+                      "live_sz":(abs(float(_rrow.get("pos") or 0))
+                                 if _rrow else 0)})
+            if _rrow is not None:
+                if meta.get("tp") and meta.get("sl"):
+                    _sv=meta.get("sz")
+                    meta["sz"]=abs(float(_rrow.get("pos") or 0))
+                    try:
+                        self.place_algo_protection(inst, meta)
+                    except Exception:
+                        pass
+                    finally:
+                        meta["sz"]=_sv
+                if "51169" in str(_oe):
+                    raise OkxError(
+                        "close_unfilled",
+                        f"exchange 51169 but live "
+                        f"{abs(float(_rrow.get('pos') or 0))} remains: {_oe}",
+                        None)
+            raise
         _ord_id = (_resp[0] or {}).get("ordId")
         # M2-2.19成交终局=live余量实际减少,不是发单受理:BCH强平
         # 三轮sCode路径无报错却全量未减,旧版直接log close记推算费
@@ -4493,7 +4704,8 @@ class Engine:
             except Exception as _e2:
                 self.log({"action":"close_partial_ioc_fallback_failed",
                           "inst":inst,"reason":reason,
-                          "error":str(_e2)[:150]})
+                          "s_code":getattr(_e2,"code",None),
+                          "error":str(_e2)[:250]})
         if (_remain is None or _remain > _expect + max(1e-8, _live_sz * 0.0001)) \
                 and sz >= _live_sz - max(1e-8,_live_sz*0.0001):
             # M3A-1.8市价平仓单canceled零成交(DOT强平10次)恒走
@@ -4509,7 +4721,9 @@ class Engine:
                         time.sleep(0.4)
             except Exception as _e2:
                 self.log({"action":"close_position_fallback_failed","inst":inst,
-                          "reason":reason,"error":str(_e2)[:150]})
+                          "reason":reason,
+                          "s_code":getattr(_e2,"code",None),
+                          "error":str(_e2)[:250]})
         if _remain is None or _remain > _expect + max(1e-8, _live_sz * 0.0001):
             _ostate = {}
             try:
@@ -4525,6 +4739,12 @@ class Engine:
                       "ord_id": _ord_id, "cl_ord_id": _body.get("clOrdId"),
                       "order_state": _ostate.get("state"),
                       "acc_fill_sz": _ostate.get("accFillSz"),
+                      "order_sz": _ostate.get("sz"),
+                      "order_pos_side": _ostate.get("posSide"),
+                      "order_reduce_only": _ostate.get("reduceOnly"),
+                      "order_ord_type": _ostate.get("ordType"),
+                      "order_px": _ostate.get("px"),
+                      "order_avg_px": _ostate.get("avgPx"),
                       # M2-2.20判因字段:保护占用/posSide口径一并落日志
                       "algos_cancelled": _algos_cancelled,
                       "algo_sz_total": _algo_sz,
@@ -4626,6 +4846,13 @@ class Engine:
             # 平live余量:成功不新排pending(held那笔等history入账,
             # 防双记),失败保留跟踪60s重试,51169清跟踪留pending。
             _held_pend = held_full_pending(self.st, inst)
+            # M3A-1.10存量自愈(启动首轮即生效):live仓+误排51169
+            # pending恒撤销pending/隔离恢复正常管理,绝不进隔离
+            # 强平。真平仓意图pending不走此路,仍强平收口。
+            if is_no_position_pending(_held_pend):
+                self._heal_live_51169(inst, meta, p,
+                                      "manage_held_51169_pending")
+                _held_pend = held_full_pending(self.st, inst)
             _algo_n = -1
             # M3A-1.7隔离终局优先:保护单已真挂上(algo pending存在+
             # 方向有效)恒清隔离恢复正常管理/利用率滚动,不再与强平
@@ -4673,19 +4900,19 @@ class Engine:
                                         "quarantine_force_close", _live_sz_q)
                 except Exception as e:
                     if "51169" in str(e):
-                        if not _held_pend:
-                            # M2-2.27纯隔离仓消失无held pending:恒排
-                            # pending等history,清跟踪不得丢账
-                            self.ledger.queue(
-                                inst, meta, est_pnl=None,
-                                reason="quarantine_force_close",
-                                close_sz=_live_sz_q)
+                        # M3A-1.10恒过confirm_closed中央闸:live仍在
+                        # 恒自愈保留跟踪,两次复查皆空才排pending清
+                        # 跟踪(held pending已在队时queue幂等复用)。
+                        _confirmed = self.confirm_closed(
+                            inst, meta, "no_position_51169")
                         self.log({"action": "quarantine_force_close_no_position",
                                   "inst": inst, "plan": meta["plan"],
+                                  "confirmed_closed": bool(_confirmed),
                                   "pending_reason": (_held_pend or {}).get("reason"),
                                   "est_pnl": (_held_pend or {}).get("est_pnl"),
                                   "amount_status": "待对账"})
-                        self.drop_tracking(inst); live_by.pop(inst, None)
+                        if _confirmed:
+                            live_by.pop(inst, None)
                     else:
                         # M2-2.20退避递增60/120/240/480/900封顶
                         _att = int(meta.get("quarantine_close_attempts") or 0) + 1
@@ -5406,8 +5633,17 @@ class Engine:
         except OkxError as e:
             self._blacklist_untradable(inst, e)  # M2-2.13落袋51121登记规格冷却
             if "51169" in str(e):
-                # 整仓已消失(非落袋清跟踪):排全平pending对账全额
+                # 整仓已消失(非落袋清跟踪):排全平pending对账全额;
+                # confirm_closed中央闸复查live,活仓恒自愈不清跟踪
                 self.confirm_closed(inst, meta, "no_position_51169", upl)
+                return False
+            if "partial_sz_ge_live" in str(e):
+                # meta张数陈旧已resync=live:短退避后按live重算落袋,
+                # 不计零成交次数、不升级终局(M3A-1.10)
+                meta["pocket_retry_until"] = time.time() + 5
+                self.log({"action":"pocket_sz_resync_retry","inst":inst,
+                          "plan":meta.get("plan"),"reason":reason,
+                          "live_sz":meta.get("sz")})
                 return False
             if reason.startswith("pocket") and "close_unfilled" in str(e):
                 # M3A-1.9落袋零成交终局:退避60/120/240,第3次恒
@@ -5423,28 +5659,48 @@ class Engine:
                           "backoff_s":_back,"close_sz":close_sz,
                           "error":str(e)[:150]})
                 if _att>=POCKET_UNFILLED_TERMINAL_ATTEMPTS:
+                    # M3A-1.10落袋零成交终局不得升级误隔离/强平:
+                    # 保护核实成立恒保留仓位+保本SL+退避重试,TP
+                    # 触发自然终局(15:04 DOT升级全平误排51169链)。
+                    # 仅保护重挂也失败的真裸仓才隔离强平。
+                    _prot=False
                     try:
-                        _live_t=self.client.positions(inst) or []
-                        _live_sz_t=abs(float(_live_t[0].get("pos") or 0)) if _live_t else sz
-                        self.close_position(
-                            inst,meta,"pocket_unfilled_terminal_full_close",
-                            _live_sz_t)
-                        self.log({"action":"pocket_unfilled_terminal_full_closed",
-                                  "inst":inst,"plan":meta.get("plan"),
-                                  "attempt":_att,"live_sz":_live_sz_t})
-                        self.drop_tracking(inst)
-                        return True
-                    except Exception as _te:
-                        if "51169" in str(_te):
-                            self.confirm_closed(inst,meta,"no_position_51169",upl)
-                            return False
-                        meta.update(quarantine=True,
+                        if meta.get("tp") and meta.get("sl") and self._algo_pending_exists(inst):
+                            meta.update(protection_verified=True,naked=False,
+                                        protection_failed=False,
+                                        protection_checked_ts=time.time())
+                            _prot=True
+                        elif meta.get("tp") and meta.get("sl"):
+                            _prot=bool(self.place_algo_protection(inst,meta))
+                    except Exception as _pe:
+                        self.log({"action":"pocket_unfilled_protection_check_failed",
+                                  "inst":inst,"error":str(_pe)[:150]})
+                    if _prot:
+                        meta.update(quarantine=False,naked=False,
+                                    protection_failed=False)
+                        meta.pop("quarantine_reason",None)
+                        meta["pocket_retry_until"]=time.time()+300
+                        if upl and upl>0:
+                            try:
+                                self.try_breakeven(inst,meta,upl=upl,
+                                    notional=float(meta.get("notional") or 0))
+                            except Exception:
+                                pass
+                        self.log({"action":"pocket_unfilled_keep_protected",
+                                  "inst":inst,"plan":meta["plan"],
+                                  "attempt":_att,"retry_s":300,
+                                  "tp":meta.get("tp"),"sl":meta.get("sl"),
+                                  "terminal":"tp_trigger_or_backoff_retry"})
+                    else:
+                        meta.update(quarantine=True,naked=True,
+                            protection_failed=True,
                             quarantine_reason="pocket_unfilled_terminal",
                             quarantine_since=meta.get("quarantine_since") or now_iso(),
                             quarantine_close_retry_ts=time.time()+60)
                         self.log({"action":"pocket_unfilled_terminal_quarantine",
-                                  "inst":inst,"plan":meta.get("plan"),
-                                  "attempt":_att,"error":str(_te)[:150]})
+                                  "inst":inst,"plan":meta["plan"],
+                                  "attempt":_att,
+                                  "error":"protection_unverified"})
             return False
         if reason.startswith("pocket"):
             meta["pocket_unfilled_attempts"]=0
@@ -6943,7 +7199,8 @@ class Engine:
                 self.log({"action": "stop_position_closed", "inst": inst,
                           "plan": meta.get("plan")})
             except OkxError as e:
-                if "51169" in str(e):
+                if "51169" in str(e) and self._verify_no_position(
+                        inst, meta, "user_stop_close_all_51169"):
                     self.ledger.queue(inst, meta, est_pnl=None,
                                       reason="user_stop_close_all_51169",
                                       close_sz=abs(float(p.get("pos") or 0)) or None)

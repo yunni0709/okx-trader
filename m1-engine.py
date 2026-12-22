@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.26"
+ENGINE_VERSION = "M2-2.27"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,22 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.27 abort绕过pending账本(09:44巡检:北NEAR开仓保护单
+# sCode51302失败,09:43:45 no_protection_abort真实平仓费0.7337
+# 已进真实费累计,但无open行、无pending_queued、realized未变、
+# pending为空,空间close行no_record)。根源类:终局平仓入账靠各
+# 调用方自觉queue,abort调用方只drop_tracking;且abort开仓未记
+# open行/开仓费,后续history补记时总费与已计平仓费双记风险。
+# 不变量:①close_position验证live余量归零的真实全平恒在中央
+# 排全平pending(held复用幂等、partial余仓不排、m2_reset归档
+# 重置除外),调用方再queue只幂等返回False,任一路径不得绕过;
+# ②abort恒先记open行+开仓费再平仓,open/close真实费经
+# fee_pre_counted预记,pending入账_book_fee_delta只补差额;
+# pending终局丢弃恒清fee_pre_counted防偷下一仓差额;③abort
+# 平仓失败保留跟踪+隔离强平重试,51169恒排pending待对账,
+# 绝不清跟踪丢账。est_pnl仅pending估算,入账恒认history;存量
+# NEAR类close行无pending/入账行启动恒补排pending恢复入账,
+# 已计平仓费靠fee_pre_counted只补开仓费差额,不重复计费。
 # M2-2.26周期超时chosen全挡(09:34巡检:北chosen五币全
 # cycle_time_budget_exceeded,remaining_s=-16.43,开仓令牌0/24
 # 保证金未触顶,零仓闲置106m)。根源类:北扩池36+兜底约45币,
@@ -714,10 +730,15 @@ class SafeLedger(Ledger):
              "close_sz": close_sz, "partial": bool(partial), **extra})
         # M2-2.13 pending金额回传:排队即带估算金额+待对账状态,
         # realized_pnl恒None直至历史入账,估算绝不冒充已入账。
-        self.log({"action": "pending_queued", "plan": meta.get("plan"),
+        _qlog = {"action": "pending_queued", "plan": meta.get("plan"),
                   "inst": inst, "reason": reason, "partial": bool(partial),
                   "close_sz": close_sz, "est_pnl": est_pnl,
-                  "realized_pnl": None, "amount_status": "待对账"})
+                  "realized_pnl": None, "amount_status": "待对账"}
+        if extra.get("close_fee") is not None:  # M2-2.27费源随pending行,已计累计不双记
+            _qlog.update({"fee": extra["close_fee"],
+                          "fee_source": extra.get("close_fee_source"),
+                          "fee_counted_elsewhere": True})
+        self.log(_qlog)
         return True
 
     def drop_pocket_pendings(self, inst, opened_at=None):
@@ -814,6 +835,8 @@ class SafeLedger(Ledger):
                 _stale_pos = True  # posId复用的新交易,走正常匹配入账
             if not _stale_pos and _hh and _hist_counted(counted, _hh[0], _iso_ms(item.get("opened_at"))):
                 self.st["pending_realized"].remove(item)
+                # M2-2.27终局已入账:预记费已含在累计,清预记防偷下一仓差额
+                self.st.setdefault("fee_pre_counted", {}).pop(item["inst"], None)
                 _cleared = _clear_pocket_booked(self.st, item["inst"],
                                                 item.get("opened_at"))
                 self.drop_pocket_pendings(item["inst"], item.get("opened_at"))
@@ -935,6 +958,7 @@ class SafeLedger(Ledger):
                 if (item["attempts"] >= 100 and same and all(
                         _hist_counted(counted, h, opened_ms) for h in same)):
                     self.st["pending_realized"].remove(item)
+                    self.st.setdefault("fee_pre_counted", {}).pop(item["inst"], None)
                     _cleared = _clear_pocket_booked(self.st, item["inst"],
                                                     item.get("opened_at"))
                     self.drop_pocket_pendings(item["inst"], item.get("opened_at"))
@@ -953,6 +977,7 @@ class SafeLedger(Ledger):
                     # 落袋已入账部分保留在realized,只清登记防扣到重开新仓;
                     # 未入账落袋pending保留,fills对账仍可真实入账。
                     self.st["pending_realized"].remove(item)
+                    self.st.setdefault("fee_pre_counted", {}).pop(item["inst"], None)
                     _cleared = _clear_pocket_booked(self.st, item["inst"],
                                                     item.get("opened_at"))
                     self.log({"action": "pending_old_drop_user_order",
@@ -1378,6 +1403,7 @@ class Engine:
                     _r.get("history_realized_pnl", _r.get("realized_pnl")),
                     _r.get("posId"),
                     queued_before_ms=_iso_ms(_r.get("ts")))
+        self._recover_terminal_close_pendings()  # M2-2.27存量abort漏账补排
         self.market = MarketCache(client)
         self._sig_cache, self._inst_cache = {}, {}
         self._sig_part_cache = {}  # M2-2.26 signal分量分级缓存
@@ -1427,6 +1453,70 @@ class Engine:
                 obj["upl_at_pocket"] = obj.pop("upl")
             obj["pnl_kind"] = "realized"
         return obj
+
+    def _recover_terminal_close_pendings(self):
+        """M2-2.27存量终局close漏账恢复(NEAR 09:43 abort close行
+        在日志但无pending/入账行,realized永不入账且fee_pre_counted
+        残留平仓费偷下一仓差额)。扫描recent:live_after=0的close
+        行之后同币无pending_queued/入账/核销/丢弃行、且当前无同币
+        全平pending/跟踪仓,恒补排pending等history入账;补排不记费
+        (close费已进累计+fee_pre_counted,入账_book_fee_delta只补
+        开仓费差额)。有open行以其ts为opened_at;无open行仅abort/
+        隔离类以close前300s为下界(新生仓),防错配更早历史。"""
+        _done = ("pending_queued", "pending_realized_booked",
+                 "missing_position_history_booked",
+                 "pending_resolved_by_terminal_booking",
+                 "pending_already_counted_drop",
+                 "pending_duplicate_all_counted_drop",
+                 "pending_old_drop_user_order",
+                 "missing_position_history_already_counted_drop_tracking")
+        recovered = 0
+        rows = list(getattr(self, "recent", []) or [])
+        for _i, _r in enumerate(rows):
+            if _r.get("action") != "close" or not _r.get("inst"):
+                continue
+            try:
+                if float(_r.get("live_after")) != 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            _inst, _reason = _r["inst"], str(_r.get("reason") or "")
+            if _reason == "m2_reset_close_all":
+                continue
+            if _inst in (self.st.get("positions") or {}):
+                continue
+            if any(not q.get("partial") and q.get("inst") == _inst
+                   for q in self.st.get("pending_realized") or []):
+                continue
+            if any(x.get("inst") == _inst and x.get("action") in _done
+                   for x in rows[_i + 1:]):
+                continue
+            _open = next((x for x in reversed(rows[:_i])
+                          if x.get("inst") == _inst
+                          and x.get("action") == "open"), None)
+            if _open and _open.get("ts"):
+                _opened = _open["ts"]
+            elif _reason in ("no_protection_abort",
+                             "margin_deviation_abort",
+                             "quarantine_force_close") and _iso_ms(_r.get("ts")):
+                _opened = datetime.datetime.fromtimestamp(
+                    _iso_ms(_r["ts"]) / 1000 - 300).isoformat(timespec="seconds")
+            else:
+                continue
+            _meta = {"plan": _r.get("plan"), "opened_at": _opened,
+                     "sz": _r.get("sz")}
+            if self.ledger.queue(
+                    _inst, _meta, est_pnl=None, reason=_reason,
+                    close_sz=_r.get("sz"), close_fee=_r.get("fee"),
+                    close_fee_source=_r.get("fee_source"),
+                    fee_counted_elsewhere=True, ord_id=_r.get("ord_id"),
+                    recovered_startup=True):
+                recovered += 1
+                self.log({"action": "terminal_close_pending_recovered_startup",
+                          "plan": _r.get("plan"), "inst": _inst,
+                          "reason": _reason, "close_ts": _r.get("ts"),
+                          "realized_pnl": None, "amount_status": "待对账"})
+        return recovered
 
     def log(self, obj):
         self._ensure_trade_row(obj)
@@ -2366,13 +2456,55 @@ class Engine:
                     self._place_order(self.order_body(inst, side, sz, plan_name=plan_name))
                     self.st["positions"][inst] = meta
                     if not self.place_algo_protection(inst, meta):
-                        self.close_position(inst, meta, "no_protection_abort")
+                        # M2-2.27 abort恒先记open行+开仓费(NEAR无open行
+                        # 致开仓费/方向/score/tp/sl全无记录),真实费预记
+                        # fee_pre_counted,pending入账只补差额防双记
+                        self._record_open(plan_name, inst)
+                        self._log_open_fee(plan_name, inst, side, meta,
+                                           leverage, sig, tp, sl, _order_ts)
+                        _close_fee = _close_src = None
+                        try:
+                            _close_fee, _close_src, _crej, _cts = \
+                                self.close_position(inst, meta,
+                                                    "no_protection_abort")
+                        except Exception as _ae:
+                            self.st["cooldown_until"][inst] = max(
+                                float(self.st["cooldown_until"].get(inst, 0)),
+                                time.time() + 1800)
+                            if "51169" in str(_ae):
+                                # 仓已消失:恒排pending等history入账,不丢账
+                                self.ledger.queue(
+                                    inst, meta, est_pnl=None,
+                                    reason="no_protection_abort",
+                                    close_sz=float(meta.get("sz") or 0) or None)
+                                self.drop_tracking(inst)
+                                self.log({"action": "open_aborted_no_protection",
+                                          "plan": plan_name, "inst": inst,
+                                          "side": side, "cooldown_s": 1800,
+                                          "realized_pnl": None,
+                                          "amount_status": "待对账",
+                                          "close_evidence": "51169_no_position"})
+                            else:
+                                # 平不掉:保留跟踪+隔离,manage强平退避重试
+                                meta["quarantine"] = True
+                                meta["quarantine_close_retry_ts"] = 0
+                                self.log({"action": "open_abort_close_failed",
+                                          "plan": plan_name, "inst": inst,
+                                          "side": side, "cooldown_s": 1800,
+                                          "error": str(_ae)[:150],
+                                          "amount_status": "待对账:隔离强平重试"})
+                            return False
                         self.drop_tracking(inst)
-                        # 保护单挂不上同币30分钟拉黑，防ARB式开仓中止循环白付手续费
+                        # 保护单挂不上同币30分钟冷却，防ARB式开仓中止循环白付手续费
                         self.st["cooldown_until"][inst] = max(
                             float(self.st["cooldown_until"].get(inst, 0)), time.time() + 1800)
-                        self.log({"action": "open_aborted_no_protection", "inst": inst,
-                                  "cooldown_s": 1800})
+                        self.log({"action": "open_aborted_no_protection",
+                                  "plan": plan_name, "inst": inst,
+                                  "side": side, "cooldown_s": 1800,
+                                  "fee": _close_fee, "fee_source": _close_src,
+                                  "fee_counted_elsewhere": True,
+                                  "realized_pnl": None,
+                                  "amount_status": "待对账"})
                         return False
                     self._record_open(plan_name, inst)
                     self._log_open_fee(plan_name, inst, side, meta, leverage,
@@ -2587,6 +2719,27 @@ class Engine:
         if _rej:
             _row["fee_magnitude_rejected"] = True
         self.log(_row)
+        if _remain == 0 and reason != "m2_reset_close_all":
+            # M2-2.27终局中央闸:live归零的真实全平恒排pending入账,
+            # 不靠调用方自觉(NEAR abort只drop_tracking漏账)。held
+            # pending已在队时queue幂等False复用;partial余仓不排;
+            # m2_reset归档重置账本除外。est仅估算,入账认history,
+            # close真实费已预记fee_pre_counted,入账只补差额。
+            _upl0 = _actual[0].get("upl")
+            _est = (round(float(_upl0) - abs(float(_fee or 0)), 4)
+                    if _upl0 not in (None, "") else None)
+            _ledger = getattr(self, "ledger", None) or SafeLedger(self.st, self.log)
+            try:
+                _ledger.queue(inst, meta, est_pnl=_est, reason=reason,
+                              close_sz=sz, close_fee=_fee,
+                              close_fee_source=_src,
+                              fee_counted_elsewhere=True, ord_id=_ord_id)
+            except Exception as _qe:
+                self.log({"action": "terminal_close_pending_queue_failed",
+                          "plan": meta.get("plan"), "inst": inst,
+                          "reason": reason, "error": str(_qe)[:150],
+                          "realized_pnl": None, "amount_status": "待对账"})
+                raise
         return (_fee, _src, _rej, _order_ts)
 
     # ---- 持仓管理：硬砍/落袋/加仓/轮动 ----
@@ -2616,6 +2769,13 @@ class Engine:
                                         "quarantine_force_close", _live_sz_q)
                 except Exception as e:
                     if "51169" in str(e):
+                        if not _held_pend:
+                            # M2-2.27纯隔离仓消失无held pending:恒排
+                            # pending等history,清跟踪不得丢账
+                            self.ledger.queue(
+                                inst, meta, est_pnl=None,
+                                reason="quarantine_force_close",
+                                close_sz=_live_sz_q)
                         self.log({"action": "quarantine_force_close_no_position",
                                   "inst": inst, "plan": meta["plan"],
                                   "pending_reason": (_held_pend or {}).get("reason"),

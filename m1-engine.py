@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.5"
+ENGINE_VERSION = "M3A-1.6"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -157,6 +157,15 @@ def naked_quarantine_items(positions):
                 "deviation_pct":meta.get("entry_deviation_pct"),
                 "paused_open":True})
     return out
+
+def add_rotate_blocked(positions, paused_open=False, meta=None):
+    """M3A-1.6不变量:任一隔离仓或paused_open时,strong_add/
+    利用率补仓/轮动全路径恒禁,只允许平仓/落袋/保护重挂。
+    DOT隔离期间SOL/XRP照常加仓轮动=隔离只挡开仓不挡放大敞口。"""
+    if paused_open: return True
+    if meta is not None and meta.get("quarantine"): return True
+    return any((m or {}).get("quarantine")
+               for m in (positions or {}).values())
 
 def plan_coins_whitelist10(plan_coins):
     seen=[]
@@ -1427,9 +1436,9 @@ def held_full_pending(st, inst):
                  if q.get("inst") == inst and not q.get("partial")), None)
 
 def close_retry_backoff_s(attempt):
-    """M2-2.20强平/abort失败退避:60/120/240/480/900封顶。
-    05:47-05:52四次canceled恒60s重试无退避,拒因未除时只刷单。"""
-    return min(60 * (2 ** max(0, int(attempt or 1) - 1)), 900)
+    """M3A-1.6强平失败退避上限60s:裸仓暴露优先于防刷单,
+    旧900s退避把DOT裸仓拖15分钟。恒60s重试。"""
+    return 60
 
 def algo_pending_total_sz(rows):
     """pending algo占用张数合计(reduce-only额度占用量)。"""
@@ -4775,7 +4784,8 @@ class Engine:
             _util_add = False; _desired_mult = 0.5
             if meta["plan"] == M3_PLAN and _band_now == "normal" \
                     and not meta.get("quarantine") \
-                    and not naked_quarantine_items(self.st.get("positions") or {}) \
+                    and not add_rotate_blocked(self.st.get("positions") or {},
+                        getattr(self, "paused_open", False), meta) \
                     and upl > -margin * 0.05 \
                     and time.time() >= float((self.st.get("util_add_until") or {}).get(inst, 0)):
                 _used_m = sum(float(_m.get("margin_est") or 0)
@@ -4803,11 +4813,17 @@ class Engine:
                     m3_add_terms(_meta_inst, _cur_notional0,
                                  _add_margin * float(meta.get("leverage") or 0),
                                  self.st.get("positions") or {}, _eq_now)
-                _m3_add_ok = bool(_m3_add_ok and _band_now == "normal"
+                _m3_add_ok = bool(_m3_add_ok and not add_rotate_blocked(
+                        self.st.get("positions") or {},
+                        getattr(self, "paused_open", False), meta)
+                    and _band_now == "normal"
                                   and m3_fee_gate_ok(self.st)
                                   and not m3_deadline_passed()
                                   and not self._stop_active())
-            if (_m3_add_ok and m3_whitelist_ok(inst)  # 存量非白名单禁加仓,管理/平仓不受挡
+            if (_m3_add_ok and not add_rotate_blocked(
+                    self.st.get("positions") or {},
+                    getattr(self, "paused_open", False), meta)
+                    and m3_whitelist_ok(inst)  # 存量非白名单禁加仓,管理/平仓不受挡
                     and _guard_mode in ("normal", "caution")  # 近失败线禁加仓
                     and not self._is_blacklisted(inst) and self._spec_ok(inst, meta["plan"])  # M2-2.13加仓同过规格闸
                     and margin >= 5 and _add_margin > 0
@@ -4856,7 +4872,7 @@ class Engine:
                             meta["stress_risk"] = round(
                                 meta["notional"] * _sr, 4)
                         if _util_add:
-                            self.st.setdefault("util_add_until", {})[inst] = time.time() + 120
+                            self.st.setdefault("util_add_until", {})[inst] = time.time() + 60
                             self.log({"action": "utilization_add", "inst": inst,
                                       "plan": meta["plan"], "add_margin": add_margin,
                                       "margin_after": meta["margin_est"],
@@ -4949,7 +4965,9 @@ class Engine:
                     except Exception as e:
                         self.errors.append({"inst": inst, "error": str(e)[:150]})
             # 北弱仓轮动：持有>=30m 浮盈<2%保证金且有更强未持信号
-            if meta["plan"] == "beitianmen":
+            if meta["plan"] == "beitianmen" and not add_rotate_blocked(
+                    self.st.get("positions") or {},
+                    getattr(self, "paused_open", False), meta):
                 try:
                     age_min = (datetime.datetime.now() - datetime.datetime.fromisoformat(
                         meta.get("opened_at") or now_iso())).total_seconds() / 60
@@ -5227,7 +5245,9 @@ class Engine:
         费用闸/截止/停机/探针槽已满(且弱仓非探针)恒不轮动。"""
         if (self._stop_active() or m3_deadline_passed()
                 or not m3_fee_gate_ok(self.st)
-                or self._m3_reset_pending_block()):
+                or self._m3_reset_pending_block()
+                or add_rotate_blocked(self.st.get("positions") or {},
+                                      getattr(self, "paused_open", False))):
             return
         weak = None
         for inst, meta in self.st["positions"].items():

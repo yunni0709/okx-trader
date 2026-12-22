@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3-3.3"
+ENGINE_VERSION = "M3-3.4"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -34,8 +34,14 @@ _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地u
 # 今晚24:00截止。STOP_ALL硬停机仅因M3新轮解除;一键control.json
 # 保留,旧control命令在M3归档时清基线,新命令即时全平。
 # 单计划:南仓槽位nantianmen承载M3,北仓beitianmen禁用零仓。
-STOP_ALL = False
-STOP_REASON = None
+# M3-3.4紧急全停(用户2026-12-22 12:35下令平仓停止):基于245
+# 白名单/保守权益/压力定额/隔离终局/冷却/保护abort修复全保留,
+# 仅硬停机STOP_ALL恒True:启动/每轮撤全部algo保护、全平所有
+# live仓(含孤儿/非白名单存量),恒停开不加仓不落袋不管理,
+# pending/history入账保留对账;平仓失败保留跟踪30秒重试不假平。
+# resume只解除control_stop,绝不解除STOP_ALL;恢复须新版本显式解除。
+STOP_ALL = True
+STOP_REASON = "user_order_stop_all_2026-12-22_m3"
 # M2-2.30一键全平停开(用户2026-12-22 11:00下令:叫停时操控电脑
 # 点按钮全平,不等版本更新)。根源:停机只能靠推新版本,更新通道
 # 最快也要分钟级且只换engine单文件,GUI按钮根本不在更新通道内。
@@ -2418,7 +2424,11 @@ class Engine:
         self._cache_lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._scan_cache = (0, [])
-        # M3:STOP_ALL已解除;停开仅因一键control/终局/归档未完成。
+        # M3-3.4:STOP_ALL硬停机;启动即置停机标记供首帧snapshot。
+        if STOP_ALL:
+            self.st["stopped"] = True
+            self.st["stop_reason"] = STOP_REASON
+            self.st.setdefault("stopped_at", now_iso())
         self.paused_open = False
         self.close_only = False
         self.stopped = False

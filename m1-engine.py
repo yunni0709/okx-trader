@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.24"
+ENGINE_VERSION = "M2-2.25"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,17 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.25 chosen阻挡原因不全/预算口径混读(09:14巡检:北chosen=
+# [NEAR,OP,BNB,XLM,AAVE]仅NEAR有cycle_budget,余4币无原因;
+# 且cycle_budget与近1h开仓0并存未解释)。根源类:chosen循环首币
+# 撞周期deadline只记该币便break,剩余chosen从未尝试也无人记因;
+# diag把周期时间预算/开仓令牌/保证金部署三口径混在一个名字下,
+# 巡检无法判读。不变量:每个chosen未开仓恒有逐币阻挡原因
+# (chosen_reasons,opened亦显式),撞deadline当前+剩余全记
+# cycle_time_budget_exceeded,终局兜底显式记名不留空白;候选被
+# 同向封顶/北弱信号/排名截断同样补因;diag恒带budget三口径
+# {cycle_time{deadline/remaining/exceeded},open_rate{opens_1h/
+# cap},margin{total/used/left}},cycle_budget=周期时间非开仓次数。
 # M2-2.24闲置diag被限频/早退吞没(08:24巡检:北零仓5槽闲置36m,
 # open_no_candidates_diag最后08:03后21m未现,market_scan持续至
 # 08:21,冷却到期后阻挡原因不可查;同07:04-07:14类)。根源类:
@@ -1161,6 +1172,47 @@ def idle_strong_ok(score, slots, min_score):
     # 抬高的min_score挡住(03:14南北全空fee_tier2 min_score被x2.25);
     # 弱信号地板0.0025/strategy_gate不变,保证金x0.5见fee_idle_terms。
     return slots >= 3 and abs(float(score or 0)) >= 0.006
+
+def chosen_outcome_reasons(chosen_insts, opened_insts, blocked):
+    """M2-2.25逐币结果(纯函数):chosen每币恒有结果,opened显式,
+    未开恒为阻挡原因;blocked缺失时显式记not_attempted_unrecorded
+    而非空白,巡检一眼能判是真阻挡还是诊断漏记。键为币名与
+    reject_reasons同口径。"""
+    opened = set(opened_insts or [])
+    out = {}
+    for inst in chosen_insts or []:
+        coin = str(inst).split("-")[0]
+        if inst in opened:
+            out[coin] = "opened"
+        elif coin in (blocked or {}):
+            out[coin] = blocked[coin]
+        else:
+            out[coin] = "not_attempted_unrecorded"
+    return out
+
+def open_budget_audit(deadline_ts, now, opens_last_hour=None,
+                      effective_cap=None, budget_total=None,
+                      used_margin=None, budget_left=None, fee_tier=None):
+    """M2-2.25预算三口径审计(纯函数):cycle_time=单轮周期时间预算
+    (CYCLE_BUDGET_S/deadline),open_rate=近1h开仓令牌,margin=保证金
+    部署预算;三者分开记,防cycle_budget与开仓0混读成矛盾。
+    未知项记None不估算。"""
+    now = float(now)
+    audit = {"cycle_time": {
+                 "deadline_ts": round(float(deadline_ts), 3),
+                 "remaining_s": round(float(deadline_ts) - now, 3),
+                 "exceeded": now > float(deadline_ts)},
+             "open_rate": {"opens_last_hour": opens_last_hour,
+                           "effective_cap": effective_cap,
+                           "fee_tier": fee_tier},
+             "margin": {
+                 "budget_total": (round(float(budget_total), 1)
+                                  if budget_total is not None else None),
+                 "used_margin": (round(float(used_margin), 1)
+                                 if used_margin is not None else None),
+                 "budget_left": (round(float(budget_left), 1)
+                                 if budget_left is not None else None)}}
+    return audit
 
 def restore_recent_actions(log_path, limit=200):
     # M2-2.10动作日志持久化:recent原仅内存30条,升版重启即丢
@@ -3134,23 +3186,31 @@ class Engine:
         deadline_ts = max(deadline_ts, time.time() + 60)
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=2) as ex:
-            futs = [ex.submit(self._open_plan, n, live_by, deadline_ts)
-                    for n in ("nantianmen", "beitianmen")]
-            for f in futs:
+            futs = {n: ex.submit(self._open_plan, n, live_by, deadline_ts)
+                    for n in ("nantianmen", "beitianmen")}
+            for _pn, f in futs.items():
                 try:
                     f.result(timeout=90)
                 except Exception as e:
                     self.errors.append({"stage": "open_new", "error": str(e)[:150]})
-                    for _pn in ("nantianmen", "beitianmen"):
-                        self._open_idle_diag(_pn, "open_plan_error",
-                                             error=str(e)[:150])
+                    # M2-2.25只覆盖出错计划diag,不抹另一计划本轮逐币结果
+                    self._open_idle_diag(_pn, "open_plan_error",
+                                         error=str(e)[:150],
+                                         budget=open_budget_audit(
+                                             deadline_ts, time.time()))
 
     def _open_plan(self, plan_name, live_by, deadline_ts):
         hour = datetime.datetime.now().hour
         plan = PLANS[plan_name]
         if time.time() > deadline_ts:
             self.log({"action": "cycle_budget_skip_open", "plan": plan_name})
-            self._open_idle_diag(plan_name, "cycle_budget_skip_open"); return
+            self._open_idle_diag(plan_name, "cycle_budget_skip_open",
+                                 budget=open_budget_audit(
+                                     deadline_ts, time.time(),
+                                     opens_last_hour=len([
+                                         t for t in self.st.get(
+                                             "open_history", {}).get(plan_name, [])
+                                         if time.time() - t < 3600]))); return
         _, eq_live, eq_est = self.equity(plan_name, live_by)
         if eq_est <= plan["fail_line"] or plan_name in self.st.get("fail_line_plans",[]):
             _last=float(self.st.setdefault("fail_line_log_ts",{}).get(plan_name,0))
@@ -3158,7 +3218,8 @@ class Engine:
                 self.st["fail_line_log_ts"][plan_name]=time.time()
                 self.log({"action": "fail_line_hit", "plan": plan_name, "equity_live": round(eq_live, 2)})
             self._open_idle_diag(plan_name, "fail_line_hit",
-                                 equity_live=round(eq_live, 2)); return
+                                 equity_live=round(eq_live, 2),
+                                 budget=open_budget_audit(deadline_ts, time.time())); return
         _guard = fail_line_guard_terms(eq_est, plan_name)  # M2-2.22近线梯度
         if _guard[0] == "stop":
             _last=float(self.st.setdefault("fail_line_guard_log_ts",{}).get(plan_name,0))
@@ -3169,13 +3230,16 @@ class Engine:
                           "fail_line": plan["fail_line"],
                           "buffer": round(eq_est - plan["fail_line"], 2)})
             self._open_idle_diag(plan_name, "fail_line_guard_stop_open",
-                                 equity_live=round(eq_live, 2)); return
+                                 equity_live=round(eq_live, 2),
+                                 budget=open_budget_audit(deadline_ts, time.time())); return
         if eq_est >= plan["target"]:
             self.log({"action": "target_hit_stop_opening", "plan": plan_name})
-            self._open_idle_diag(plan_name, "target_hit_stop_opening"); return
+            self._open_idle_diag(plan_name, "target_hit_stop_opening",
+                                 budget=open_budget_audit(deadline_ts, time.time())); return
         if DEADLINE is not None and datetime.datetime.now() >= DEADLINE:
             self.log({"action": "deadline_stop_opening", "plan": plan_name})
-            self._open_idle_diag(plan_name, "deadline_stop_opening"); return
+            self._open_idle_diag(plan_name, "deadline_stop_opening",
+                                 budget=open_budget_audit(deadline_ts, time.time())); return
         held = [i for i, m in self.st["positions"].items() if m["plan"] == plan_name]
         slots = min(plan["max_positions"], _guard[2]) - len(held)  # M2-2.22近线仓数帽
         scan = self.scan_universe()
@@ -3192,12 +3256,14 @@ class Engine:
             if slots <= 0 and opp:
                 self._south_opportunity_rotate(live_by, opp)
                 self._open_idle_diag(plan_name, "slots_full_rotate_check",
-                                     slots=slots, held=len(held)); return
+                                     slots=slots, held=len(held),
+                                     budget=open_budget_audit(deadline_ts, time.time())); return
         else:
             plan_coins = plan["coins"]
         if slots <= 0:
             self._open_idle_diag(plan_name, "slots_full",
-                                 slots=slots, held=len(held)); return
+                                 slots=slots, held=len(held),
+                                 budget=open_budget_audit(deadline_ts, time.time())); return
         used = sum(float(m.get("margin_est") or 0)
                    for m in self.st["positions"].values() if m["plan"] == plan_name)
         budget_total = (max(plan["budget_floor"], eq_est * plan["deploy_pct"])
@@ -3207,7 +3273,12 @@ class Engine:
             self._open_idle_diag(plan_name, "budget_exhausted", slots=slots,
                                  held=len(held),
                                  budget_total=round(budget_total, 1),
-                                 budget_left=round(budget_left, 1)); return
+                                 budget_left=round(budget_left, 1),
+                                 budget=open_budget_audit(
+                                     deadline_ts, time.time(),
+                                     budget_total=budget_total,
+                                     used_margin=used,
+                                     budget_left=budget_left)); return
         power = plan_name == "nantianmen" and hour >= POWER_HOUR
         min_score = POWER_MIN_SCORE if power else plan["min_score"]
         if slots >= 3:
@@ -3272,6 +3343,8 @@ class Engine:
                 _rej[coin]="signal_error"
                 self._open_idle_diag(plan_name, "signal_error", slots=slots,
                                      held=len(held), reject_reasons=_rej,
+                                     chosen=[], chosen_reasons={}, opened=[],
+                                     budget=open_budget_audit(deadline_ts, time.time()),
                                      error=str(e)[:120]); return
             # M2-2.12:4h上限移到取信号后判豁免(旧顺序强信号也穿不过);
             # 拉黑/pending/spec/held/reopen仍在信号前全挡,不豁免。
@@ -3338,6 +3411,10 @@ class Engine:
         # 北震荡市无强信号抬门槛
         if plan_name == "beitianmen" and cands and \
                 max(abs(c["score"]) for c in cands) < 0.006:
+            # M2-2.25被过滤候选恒补因,不留无解释消失
+            for c in cands:
+                if abs(c["score"]) < 0.0015:
+                    _rej[c["inst"].split("-")[0]] = "north_weak_no_strong_signal"
             cands = [c for c in cands if abs(c["score"]) >= 0.0015]
         _held_side={}
         for _i,_m in self.st["positions"].items():
@@ -3347,11 +3424,16 @@ class Engine:
         # 旧口径把后续同向候选全滤掉致北1/5仓闲置。封顶50%预算仍由
         # same_dir_scales在chosen分配时执行。
         if _held_side:
+            for c in cands:  # M2-2.25同向封顶过滤恒补因
+                if _held_side.get(c["side"],0) >= budget_total*plan["same_dir_cap"]:
+                    _rej[c["inst"].split("-")[0]] = "same_dir_cap_filter"
             cands=[c for c in cands
                    if _held_side.get(c["side"],0) < budget_total*plan["same_dir_cap"]]
         # M2-2.8:BTC/ETH同轮可各开,不再同轮只取一;同向封顶在下方
         # same_dir_scales分配时执行,单仓帽见major_south_caps。
         chosen = cands[:slots]
+        for c in cands[slots:]:  # M2-2.25排名截断恒补因
+            _rej[c["inst"].split("-")[0]] = "slots_rank_cutoff"
         if not chosen:
             # M2-2.24闲置可审计:每轮恒产diag(旧slots>=2+300s限频致21m无diag)
             self._open_idle_diag(
@@ -3362,6 +3444,15 @@ class Engine:
                 budget_total=round(budget_total, 1),
                 min_score=round(min_score, 6),
                 fee_tier=_fee_info["tier"], scan_n=_idle_scan_n,
+                chosen=[], chosen_reasons={}, opened=[],
+                budget=open_budget_audit(
+                    deadline_ts, time.time(),
+                    opens_last_hour=len([
+                        t for t in self.st.get("open_history", {}).get(plan_name, [])
+                        if time.time() - t < 3600]),
+                    effective_cap=_eff_cap, budget_total=budget_total,
+                    used_margin=used, budget_left=budget_left,
+                    fee_tier=_fee_info["tier"]),
                 scan_top=[r["coin"] for r in scan[:12]])
             return
         weights = WEIGHTS[:len(chosen)]
@@ -3384,113 +3475,139 @@ class Engine:
             self.st["token_dedup_done"][plan_name] = True
         self.st["open_history"][plan_name] = hist
         _blocked = {}; _opened = []
-        for sig, w in zip(chosen, weights):
-            if time.time() > deadline_ts:
-                _blocked[sig["inst"].split("-")[0]] = "cycle_budget"
-                break
-            _refill = False
-            if len(hist) >= _eff_cap:
-                # M2-2.4:硬顶防过度交易不变,但集体平仓后持仓<3闲置时给
-                # 每小时最多2次补仓额度(中等信号+降杠杆+减半保证金,见
-                # refill_allowed);额度外仍硬顶,旧slots绕过36次/时不复发。
-                _pos_n = sum(1 for m in self.st["positions"].values()
-                             if m["plan"] == plan_name)
-                _refill = refill_allowed(
-                    plan_name, len(hist), _eff_cap, _pos_n,
-                    self.st.get("refill_history", {}).get(plan_name, []),
-                    sig.get("score"))
-                if not _refill:
-                    # M2-2.5 skip限频聚合:每币10分钟一条(旧版每轮4条刷屏43条淹没明细)
-                    _sk = self.st.setdefault("skip_log_at", {})
-                    _key = f"{plan_name}:{sig['inst']}"
-                    if time.time() - float(_sk.get(_key, 0)) >= 600:
-                        _sk[_key] = time.time()
-                        self.log({"action": "open_rate_cap_hard_skip", "plan": plan_name,
-                                  "inst": sig["inst"], "opens_last_hour": len(hist),
-                                  "cap": _eff_cap, "positions": _pos_n,
-                                  "suppressed_since_last": int(self.st.setdefault(
-                                      "skip_suppressed", {}).pop(_key, 0))})
-                    else:
-                        _sup = self.st.setdefault("skip_suppressed", {})
-                        _sup[_key] = int(_sup.get(_key, 0)) + 1
-                    _blocked[sig["inst"].split("-")[0]] = "open_rate_cap"
+        try:
+            for _ci, (sig, w) in enumerate(zip(chosen, weights)):
+                if time.time() > deadline_ts:
+                    # M2-2.25撞周期时间预算:当前+剩余chosen全记因(旧只记
+                    # 首币break,余币无原因);与近1h开仓令牌无关,见budget
+                    for _rest in chosen[_ci:]:
+                        _blocked[_rest["inst"].split("-")[0]] = \
+                            "cycle_time_budget_exceeded"
+                    break
+                _refill = False
+                if len(hist) >= _eff_cap:
+                    # M2-2.4:硬顶防过度交易不变,但集体平仓后持仓<3闲置时给
+                    # 每小时最多2次补仓额度(中等信号+降杠杆+减半保证金,见
+                    # refill_allowed);额度外仍硬顶,旧slots绕过36次/时不复发。
+                    _pos_n = sum(1 for m in self.st["positions"].values()
+                                 if m["plan"] == plan_name)
+                    _refill = refill_allowed(
+                        plan_name, len(hist), _eff_cap, _pos_n,
+                        self.st.get("refill_history", {}).get(plan_name, []),
+                        sig.get("score"))
+                    if not _refill:
+                        # M2-2.5 skip限频聚合:每币10分钟一条(旧版每轮4条刷屏43条淹没明细)
+                        _sk = self.st.setdefault("skip_log_at", {})
+                        _key = f"{plan_name}:{sig['inst']}"
+                        if time.time() - float(_sk.get(_key, 0)) >= 600:
+                            _sk[_key] = time.time()
+                            self.log({"action": "open_rate_cap_hard_skip", "plan": plan_name,
+                                      "inst": sig["inst"], "opens_last_hour": len(hist),
+                                      "cap": _eff_cap, "positions": _pos_n,
+                                      "suppressed_since_last": int(self.st.setdefault(
+                                          "skip_suppressed", {}).pop(_key, 0))})
+                        else:
+                            _sup = self.st.setdefault("skip_suppressed", {})
+                            _sup[_key] = int(_sup.get(_key, 0)) + 1
+                        _blocked[sig["inst"].split("-")[0]] = "open_rate_cap"
+                        continue
+                    self.st.setdefault("refill_history", {}).setdefault(
+                        plan_name, []).append(time.time())
+                    self.log({"action": "open_refill_allowance", "plan": plan_name,
+                              "inst": sig["inst"], "positions": _pos_n,
+                              "opens_last_hour": len(hist)})
+                lev, lev_why = leverage_tier(plan_name, sig)
+                _refill_factor = 1.0
+                if _refill:
+                    _terms = refill_terms(plan_name, _pos_n)
+                    lev = min(lev, _terms[1]); _refill_factor = _terms[2]
+                    lev_why += f";空槽补仓降杠杆档(持仓{_pos_n},保证金x{_refill_factor})"
+                _major_caps = major_south_caps(sig) if plan_name == "nantianmen" else None
+                if _major_caps:
+                    lev = min(lev, _major_caps[0])
+                    lev_why += ";大币趋势确认仓封顶35倍"
+                sig = dict(sig); sig["leverage_tier_why"] = lev_why
+                margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
+                if _refill:
+                    margin *= _refill_factor  # 补仓保证金打折,防触顶后报复性重仓
+                margin *= _idle_margin_factor  # M2-2.6 tier2闲置小仓部署,单笔费减半
+                margin *= _guard[1]  # M2-2.22近失败线保证金降档(derisk x0.35/caution x0.6)
+                sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
+                margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
+                # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
+                margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * _refill_factor * _idle_margin_factor * _guard[1] * float(sig.get("size_factor") or 1.0))  # M2-2.22下限随守卫降档防顶回  # M2-2.4下限随确信度缩放,弱信号不被下限顶成全仓;2.6 tier2闲置下限同步减半否则小仓被顶回
+                margin = min(margin, plan["max_margin"])
+                if _major_caps:
+                    margin = min(margin, _major_caps[1])  # 大币保证金<=25
+                # M2-2.3风险预算恒定:名义帽=max_margin*基准杠杆(南1400/北3000),
+                # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大
+                _notional_cap = notional_cap_for(plan_name, sig["inst"].split("-")[0])  # M2-2.16 sizing与下单同帽
+                margin = min(margin, _notional_cap / lev)
+                min_margin = 20 if plan_name == "beitianmen" else 5
+                _mf_act, margin = margin_floor_terms(
+                    margin, min_margin, lev, _notional_cap,
+                    budget_left=budget_left,
+                    margin_cap=_major_caps[1] if _major_caps else plan["max_margin"])
+                if _mf_act == "bump":
+                    self.log({"action": "open_margin_bumped_to_floor", "plan": plan_name,
+                              "inst": sig["inst"], "margin": margin,
+                              "min_margin": min_margin})
+                elif _mf_act == "skip":
+                    # M2-2.14远线小保证金抑制5分钟,同币同额不再每周期重试
+                    self.st.setdefault("margin_skip_until", {})[sig["inst"]] = time.time() + 300
+                    self.log({"action": "open_skip_margin_too_small", "plan": plan_name,
+                              "inst": sig["inst"], "margin": round(margin, 4),
+                              "min_margin": min_margin, "suppress_s": 300})
+                    _blocked[sig["inst"].split("-")[0]] = "margin_too_small"
                     continue
-                self.st.setdefault("refill_history", {}).setdefault(
-                    plan_name, []).append(time.time())
-                self.log({"action": "open_refill_allowance", "plan": plan_name,
-                          "inst": sig["inst"], "positions": _pos_n,
-                          "opens_last_hour": len(hist)})
-            lev, lev_why = leverage_tier(plan_name, sig)
-            _refill_factor = 1.0
-            if _refill:
-                _terms = refill_terms(plan_name, _pos_n)
-                lev = min(lev, _terms[1]); _refill_factor = _terms[2]
-                lev_why += f";空槽补仓降杠杆档(持仓{_pos_n},保证金x{_refill_factor})"
-            _major_caps = major_south_caps(sig) if plan_name == "nantianmen" else None
-            if _major_caps:
-                lev = min(lev, _major_caps[0])
-                lev_why += ";大币趋势确认仓封顶35倍"
-            sig = dict(sig); sig["leverage_tier_why"] = lev_why
-            margin = budget_left * (w / sum(weights)) * scales[sig["side"]] * sig["size_factor"]
-            if _refill:
-                margin *= _refill_factor  # 补仓保证金打折,防触顶后报复性重仓
-            margin *= _idle_margin_factor  # M2-2.6 tier2闲置小仓部署,单笔费减半
-            margin *= _guard[1]  # M2-2.22近失败线保证金降档(derisk x0.35/caution x0.6)
-            sl_pct = min(max(sig["atr_pct"], 0.0035), 0.7 / lev)
-            margin = risk_capped_margin(margin, eq_est, plan, sl_pct, lev, power)
-            # 资金不空置：保证金下限南权益12%/北8%，小仓不算发力
-            margin = max(margin, eq_est * (0.08 if plan_name == "beitianmen" else 0.12) * _refill_factor * _idle_margin_factor * _guard[1] * float(sig.get("size_factor") or 1.0))  # M2-2.22下限随守卫降档防顶回  # M2-2.4下限随确信度缩放,弱信号不被下限顶成全仓;2.6 tier2闲置下限同步减半否则小仓被顶回
-            margin = min(margin, plan["max_margin"])
-            if _major_caps:
-                margin = min(margin, _major_caps[1])  # 大币保证金<=25
-            # M2-2.3风险预算恒定:名义帽=max_margin*基准杠杆(南1400/北3000),
-            # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大
-            _notional_cap = notional_cap_for(plan_name, sig["inst"].split("-")[0])  # M2-2.16 sizing与下单同帽
-            margin = min(margin, _notional_cap / lev)
-            min_margin = 20 if plan_name == "beitianmen" else 5
-            _mf_act, margin = margin_floor_terms(
-                margin, min_margin, lev, _notional_cap,
-                budget_left=budget_left,
-                margin_cap=_major_caps[1] if _major_caps else plan["max_margin"])
-            if _mf_act == "bump":
-                self.log({"action": "open_margin_bumped_to_floor", "plan": plan_name,
-                          "inst": sig["inst"], "margin": margin,
-                          "min_margin": min_margin})
-            elif _mf_act == "skip":
-                # M2-2.14远线小保证金抑制5分钟,同币同额不再每周期重试
-                self.st.setdefault("margin_skip_until", {})[sig["inst"]] = time.time() + 300
-                self.log({"action": "open_skip_margin_too_small", "plan": plan_name,
-                          "inst": sig["inst"], "margin": round(margin, 4),
-                          "min_margin": min_margin, "suppress_s": 300})
-                _blocked[sig["inst"].split("-")[0]] = "margin_too_small"
-                continue
-            hist.append(time.time())  # 尝试即计数(含失败/拒单),口径与adapt一致
-            self.st["open_history"][plan_name] = hist
-            try:
-                if self.open_position(plan_name, sig, margin, lev) is not False:
-                    _opened.append(sig["inst"])
-                else:
-                    _blocked[sig["inst"].split("-")[0]] = "open_refused"
-            except Exception as e:
-                _blocked[sig["inst"].split("-")[0]] = "open_failed"
-                self.st["cooldown_until"][sig["inst"]] = max(
-                    float(self.st["cooldown_until"].get(sig["inst"], 0)), time.time() + 60)
-                self._blacklist_untradable(sig["inst"], e)
-                _sp={}
+                hist.append(time.time())  # 尝试即计数(含失败/拒单),口径与adapt一致
+                self.st["open_history"][plan_name] = hist
                 try:
-                    _sp=self.instrument(sig["inst"]) or {}
-                except Exception:
-                    pass
-                self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
-                          "lotSz": _sp.get("lotSz"), "minSz": _sp.get("minSz"),
-                          "ctVal": _sp.get("ctVal"),
-                          "error": str(e)[:150]})
+                    if self.open_position(plan_name, sig, margin, lev) is not False:
+                        _opened.append(sig["inst"])
+                    else:
+                        _blocked[sig["inst"].split("-")[0]] = "open_refused"
+                except Exception as e:
+                    _blocked[sig["inst"].split("-")[0]] = "open_failed"
+                    self.st["cooldown_until"][sig["inst"]] = max(
+                        float(self.st["cooldown_until"].get(sig["inst"], 0)), time.time() + 60)
+                    self._blacklist_untradable(sig["inst"], e)
+                    _sp={}
+                    try:
+                        _sp=self.instrument(sig["inst"]) or {}
+                    except Exception:
+                        pass
+                    self.log({"action": "open_failed_cooldown", "inst": sig["inst"],
+                              "lotSz": _sp.get("lotSz"), "minSz": _sp.get("minSz"),
+                              "ctVal": _sp.get("ctVal"),
+                              "error": str(e)[:150]})
+        except Exception as e:
+            # M2-2.25 chosen循环意外异常:未开chosen全记因再产diag,不留空白
+            self.errors.append({"stage": "open_chosen_loop", "plan": plan_name,
+                                "error": str(e)[:150]})
+            for _c in chosen:
+                _coin = _c["inst"].split("-")[0]
+                if _c["inst"] not in _opened and _coin not in _blocked:
+                    _blocked[_coin] = "open_loop_error:" + type(e).__name__
         # M2-2.24有候选但全被帽/保证金/拒单挡下同样恒产diag,成功也刷新
+        # M2-2.25 chosen逐币结果+预算三口径恒入diag(09:14四币无因)
+        _chosen_insts = [c["inst"] for c in chosen]
+        _used_after = sum(float(m.get("margin_est") or 0)
+                          for m in self.st["positions"].values()
+                          if m["plan"] == plan_name)
         self._open_idle_diag(
             plan_name, "opened" if _opened else "chosen_blocked",
             slots=max(0, slots - len(_opened)), held=len(held) + len(_opened),
             reject_reasons={**_rej, **_blocked},
-            chosen=[c["inst"] for c in chosen], opened=_opened,
+            chosen=_chosen_insts, opened=_opened,
+            chosen_reasons=chosen_outcome_reasons(
+                _chosen_insts, _opened, _blocked),
+            budget=open_budget_audit(
+                deadline_ts, time.time(), opens_last_hour=len(hist),
+                effective_cap=_eff_cap, budget_total=budget_total,
+                used_margin=_used_after,
+                budget_left=budget_total - _used_after,
+                fee_tier=_fee_info["tier"]),
             min_score=round(min_score, 6), fee_tier=_fee_info["tier"],
             scan_top=[r["coin"] for r in scan[:12]])
 

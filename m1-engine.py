@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.1"
+ENGINE_VERSION = "M3A-1.2"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -40,6 +40,12 @@ _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地u
 # live仓(含孤儿/非白名单存量),恒停开不加仓不落袋不管理,
 # pending/history入账保留对账;平仓失败保留跟踪30秒重试不假平。
 # resume只解除control_stop,绝不解除STOP_ALL;恢复须新版本显式解除。
+# M3A-1.2:NEAR批准仍不入账根源——13:08旧版resolve归档批准时
+# decision已consumed且booking_approved_pos_id未写(3.5才加),1.1精确闸
+# 两条路(flag+pos_id/未消费decision)全断,counted键继续挡。修复:存量
+# booking_approved_manual=True即人工已确认隔离行身份,approved_pos_id
+# 缺失时以quarantine_history.posId回填恒放行;control兼容posId驼峰。
+# 入账后pending清零,下周期归档M3重置200。
 # M3A-1.1(用户纠正):M3失败归档,M3A重置本金200目标230失败150截止今晚24:00。
 # pending对清后才归档重置,未清零fail-closed不开仓;空间归档M3只显示M3A。
 # 硬闸:白名单10币/保守权益160降仓155停开150全平/跳空压力定额/pending终局/
@@ -628,15 +634,19 @@ def _exact_manual_approve(st, item, h=None):
             return None
         if qh.get("uTime") and str(h.get("uTime") or "") != str(qh["uTime"]):
             return None  # posId复用:只认隔离的那一段历史
-    if item.get("booking_approved_manual") and \
-            str(item.get("booking_approved_pos_id") or "") == qpos:
-        return {"decision": "approve", "pos_id": qpos,
-                "inst": item["inst"], "archived_approved": True}
+    if item.get("booking_approved_manual"):
+        _apos = str(item.get("booking_approved_pos_id") or "")
+        # 存量旧版批准标记无pos_id:人工确认的即隔离行本身,回填恒放行;
+        # 带pos_id则必须精确相等,不符恒挡。
+        if not _apos or _apos == qpos:
+            item["booking_approved_pos_id"] = qpos
+            return {"decision": "approve", "pos_id": qpos,
+                    "inst": item["inst"], "archived_approved": True}
     for d in (st or {}).get("booking_decisions") or []:
         if d.get("consumed") or d.get("decision") != "approve":
             continue
-        if d.get("inst") == item["inst"] and str(d.get("pos_id") or "") \
-                and str(d["pos_id"]) == qpos:
+        _dpos = str(d.get("pos_id") or d.get("posId") or "")
+        if d.get("inst") == item["inst"] and _dpos and _dpos == qpos:
             return d
     return None
 
@@ -2651,12 +2661,12 @@ class Engine:
                           "control_action": action, "error": "missing inst"})
                 return False
             self.st.setdefault("booking_decisions", []).append({
-                "inst": inst, "pos_id": cmd.get("pos_id"),
+                "inst": inst, "pos_id": cmd.get("pos_id") or cmd.get("posId"),
                 "decision": "approve" if action == CONTROL_APPROVE_BOOKING else "reject",
                 "source": cmd.get("source"), "nonce": nonce,
                 "ts": time.time(), "consumed": False})
             self.log({"action": "control_booking_decision_received",
-                      "inst": inst, "posId": cmd.get("pos_id"),
+                      "inst": inst, "posId": cmd.get("pos_id") or cmd.get("posId"),
                       "decision": action, "source": cmd.get("source"),
                       "amount_status": "人工处置已登记:下轮对账执行"})
             return True

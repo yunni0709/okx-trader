@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.12"
+ENGINE_VERSION = "M3A-1.13"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -23,6 +23,27 @@ def _validate_update_payload_m2(payload):
         return False, "not an M-series engine update"
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
+
+# M3A-1.13(浏览器实证16:07欧易模拟盘):DOT空1927张浮盈+22.27,
+# 当前委托两条DOT买入平空市价零成交挂单15:27:34 1080张+
+# 15:50:07 847张=1927全仓,页面"市价平仓中系统自动追单";
+# 历史平仓单被系统自动撤销"存在更优价格的同方向订单,系统已
+# 自动撤销该只减仓订单"。根源:卡死的市价平仓单长期占只减仓
+# 额度,堵死后续落袋/平仓(新单超额被系统canceled零成交);
+# 旧版只撤algo保护单,从不查orders-pending普通委托,落袋退避
+# 期间陈旧单无人清,越积越多直至占满全仓额度。不变量:发任何
+# 平仓/落袋/IOC/close-position前恒先查当前委托,撤销同币同
+# 平仓方向零成交陈旧市价只减仓单并复查额度释放;市价平仓单
+# 存活上限30s,周期巡扫超时必撤;落袋前恒清同方向只减仓挂单;
+# 保护TP/SL是algo单走orders-algo-pending独立端点,本闸只碰
+# orders-pending普通委托且跳过algoId/oco/conditional/trigger,
+# 恒不误撤保护。开仓/加仓单方向与平仓相反,恒不误撤。
+# M3A-1.13桌面更新点(用户下令GitHub太慢):引擎优先检查桌面
+# OKR模拟交易数据文件夹的m1-version.json/m1-engine.py,版本更高+
+# ENGINE_VERSION标记一致才经apply_update原子替换(py_compile
+# 自检+备份+os.replace,失败回滚),本地缺失/无效/不更高/失败
+# 恒回退GitHub备用。鸡生蛋:1.13本身仍须GitHub落地一次,之后
+# 云泥把新版两文件写桌面文件夹即秒级生效,不等CDN。
 
 # M2-2.29停机版(用户2026-12-22 10:58明确下令全部停止、平仓)。
 # 不变量:STOP_ALL恒True,启动/每轮取消全部algo保护、全平南北所有
@@ -1485,6 +1506,64 @@ def pocket_close_backoff_s(attempt):
 
 POCKET_UNFILLED_TERMINAL_ATTEMPTS = 3
 
+STALE_MARKET_CLOSE_TTL_S = 30  # 市价平仓单存活上限:超30s零成交必撤
+STALE_CLOSE_SWEEP_INTERVAL_S = 15
+
+def _truthy(v):
+    return v is True or str(v).lower() in ("true", "1", "yes")
+
+def is_stale_close_order(row, inst, side, now_ms=None,
+                         ttl_s=STALE_MARKET_CLOSE_TTL_S, force=False):
+    """M3A-1.13陈旧市价平仓单判定(纯函数,故障注入可测)。
+    side=持仓方向:平空买入/平多卖出,开仓加仓方向相反恒不误撤。
+    只认普通委托市价/IOC单:algo保护单(TP/SL)不在orders-pending,
+    带algoId或ordType=oco/conditional/trigger/move_order_stop恒跳过。
+    只减仓证据:reduceOnly真(net)或posSide=持仓方向(long_short)。
+    零成交(accFillSz=0)才算卡死;force=发新平仓前恒清(旧单即陈旧),
+    非force须存活超ttl_s(周期巡扫超时必撤)。cTime缺失:force恒清,
+    巡扫不误撤无法判龄单。"""
+    r = row or {}
+    if r.get("algoId"):
+        return False
+    if str(r.get("ordType") or "").lower() in (
+            "oco", "conditional", "trigger", "move_order_stop"):
+        return False
+    if str(r.get("ordType") or "market").lower() not in ("market", "ioc"):
+        return False
+    if inst and r.get("instId") and r.get("instId") != inst:
+        return False
+    close_side = "sell" if side == "long" else "buy"
+    if str(r.get("side") or "").lower() != close_side:
+        return False
+    if not (_truthy(r.get("reduceOnly"))
+            or str(r.get("posSide") or "").lower() == side):
+        return False
+    if str(r.get("state") or "live").lower() not in (
+            "live", "partially_filled", ""):
+        return False
+    try:
+        if float(r.get("accFillSz") or 0) > 0:
+            return False
+    except Exception:
+        return False
+    if not r.get("ordId"):
+        return False
+    if force:
+        return True
+    try:
+        ctime = float(r.get("cTime") or 0)
+    except Exception:
+        ctime = 0
+    if ctime <= 0:
+        return False
+    now_ms = time.time() * 1000 if now_ms is None else now_ms
+    return (now_ms - ctime) >= float(ttl_s) * 1000
+
+def stale_close_orders(rows, inst, side, now_ms=None,
+                       ttl_s=STALE_MARKET_CLOSE_TTL_S, force=False):
+    return [r for r in rows or []
+            if is_stale_close_order(r, inst, side, now_ms, ttl_s, force)]
+
 def ioc_close_px(mark_px, side, tick):
     """M3A-1.12 IOC限价恒贴live mark且不越price-limit带。
     1.11强制穿mark0.3%方向错:DOT mark0.556穿价0.5577越max
@@ -1553,6 +1632,69 @@ def _auto_confirm_strong_loss(h,item,st=None):
         return False
     if _quarantine_evidence(h,item)!="strong": return False
     return _full_close_evidence(h,(item or {}).get("close_sz")) is not False
+
+def update_version_key(v):
+    """版本序键:M3<M3A<M4,同系列比主.次。无法解析返回None。"""
+    m = re.fullmatch(r"M(\d+)([A-Z]?)-(\d+)(?:\.(\d+))?",
+                     str(v or ""))
+    if not m:
+        return None
+    return (int(m.group(1)), m.group(2) or "",
+            int(m.group(3)), int(m.group(4) or 0))
+
+def local_update_dirs(here=None):
+    """桌面更新点候选目录(去重保序):环境变量优先,其次用户桌面
+    重定向D:\\桌面\\OKR模拟交易数据、家目录桌面、程序同级目录。"""
+    cands = []
+    env = os.environ.get("YUNNI_UPDATE_DIR")
+    if env:
+        cands.append(env)
+    cands.append(r"D:\桌面\OKR模拟交易数据")
+    home = os.path.expanduser("~")
+    cands.append(os.path.join(home, "Desktop", "OKR模拟交易数据"))
+    cands.append(os.path.join(home, "桌面", "OKR模拟交易数据"))
+    if here:
+        cands.append(os.path.join(os.path.dirname(
+            os.path.abspath(here)), "OKR模拟交易数据"))
+        cands.append(os.path.join(here, "OKR模拟交易数据"))
+    out = []
+    for c in cands:
+        if c and c not in out:
+            out.append(c)
+    return out
+
+def read_local_update(dirs, current_version):
+    """读本地更新点:返回(payload,code,dir)或(None,reason,dir)。
+    恒校验:version格式通用M系列且严格高于当前、引擎文件含
+    ENGINE_VERSION="version"标记;任一不符恒不更新(回退GitHub)。"""
+    cur = update_version_key(current_version)
+    for d in dirs or []:
+        vpath = os.path.join(d, "m1-version.json")
+        epath = os.path.join(d, "m1-engine.py")
+        if not (os.path.isfile(vpath) and os.path.isfile(epath)):
+            continue
+        try:
+            with open(vpath, encoding="utf-8") as f:
+                payload = json.load(f)
+        except Exception as e:
+            return None, f"local_version_unreadable:{e}", d
+        version = str((payload or {}).get("version") or "")
+        key = update_version_key(version)
+        if key is None:
+            return None, f"local_version_invalid:{version}", d
+        if cur is not None and key <= cur:
+            return None, f"local_version_not_higher:{version}", d
+        try:
+            with open(epath, "rb") as f:
+                code = f.read()
+        except Exception as e:
+            return None, f"local_engine_unreadable:{e}", d
+        if f'ENGINE_VERSION = "{version}"'.encode() not in code:
+            return None, f"local_engine_version_mismatch:{version}", d
+        if len(code) < 10000:
+            return None, f"local_engine_too_small:{len(code)}", d
+        return payload, code, d
+    return None, "local_update_absent", None
 
 def algo_pending_total_sz(rows):
     """pending algo占用张数合计(reduce-only额度占用量)。"""
@@ -3957,6 +4099,116 @@ class Engine:
             if not ok:
                 meta["protection_failed"] = True
 
+    def cancel_stale_close_orders(self, inst, meta, reason, force=False):
+        """M3A-1.13中央闸:撤销同币同平仓方向零成交陈旧市价只减仓
+        单并复查释放。浏览器实证DOT两条市价平空单1080+847=1927
+        占满只减仓额度,后续落袋单被系统自动撤销零成交,卡3小时。
+        force=True=发新平仓/落袋前恒清旧单;force=False=巡扫只撤
+        存活超STALE_MARKET_CLOSE_TTL_S的。只查orders-pending普通
+        委托,algo保护TP/SL独立端点恒不误撤。撤单受理≠额度释放:
+        恒复查pending至目标ordId消失(3x0.4s)。查询/撤单失败只
+        报警不阻断平仓(硬砍优先,close_unfilled终闸兜底),残留
+        恒落日志。返回(撤单数,占用张数,残留数)。"""
+        side = (meta or {}).get("side") or "short"
+        try:
+            rows = self.client.request(
+                "GET",
+                f"/api/v5/trade/orders-pending?instType=SWAP&instId={inst}",
+                private=True) or []
+        except Exception as e:
+            self.log({"action": "stale_close_order_query_failed",
+                      "inst": inst, "reason": reason,
+                      "error": str(e)[:150]})
+            return 0, 0.0, 0
+        targets = stale_close_orders(rows, inst, side, force=force)
+        if not targets:
+            return 0, 0.0, 0
+        total_sz = round(sum(abs(float(r.get("sz") or 0))
+                             for r in targets), 8)
+        target_ids = [str(r["ordId"]) for r in targets]
+        bad = []
+        for r in targets:
+            try:
+                resp = self.client.request(
+                    "POST", "/api/v5/trade/cancel-order",
+                    {"instId": inst, "ordId": str(r["ordId"])},
+                    private=True) or []
+                _r0 = (resp[0] or {}) if resp else {}
+                if str(_r0.get("sCode") or "") != "0":
+                    bad.append({"ord_id": str(r["ordId"]),
+                                "s_code": _r0.get("sCode"),
+                                "s_msg": _r0.get("sMsg")})
+            except Exception as e:
+                bad.append({"ord_id": str(r["ordId"]),
+                            "s_code": getattr(e, "code", None),
+                            "s_msg": str(e)[:150]})
+        _remain = target_ids
+        for _try in range(3):
+            try:
+                _rows2 = self.client.request(
+                    "GET",
+                    f"/api/v5/trade/orders-pending?instType=SWAP&instId={inst}",
+                    private=True) or []
+            except Exception:
+                break
+            _live_ids = {str(r.get("ordId")) for r in _rows2}
+            _remain = [i for i in target_ids if i in _live_ids]
+            if not _remain:
+                break
+            if _try < 2:
+                time.sleep(0.4)
+        self.log({"action": "stale_close_orders_cancelled",
+                  "inst": inst, "plan": (meta or {}).get("plan"),
+                  "reason": reason, "force": bool(force),
+                  "count": len(targets), "sz_total": total_sz,
+                  "ord_ids": target_ids,
+                  "cancel_failed": bad,
+                  "remaining_count": len(_remain),
+                  "remaining_ord_ids": _remain})
+        return len(targets) - len(_remain), total_sz, len(_remain)
+
+    def sweep_stale_close_orders(self, live_by):
+        """M3A-1.13周期巡扫:市价平仓单存活超30s零成交必撤,不等
+        下一次落袋重试(退避300s期间陈旧单占额度无人清=DOT根源)。
+        每币15s节流防API刷爆;撤后活仓无algo保护恒重挂TP/SL,
+        不裸奔。单币异常隔离不连带管理停摆。"""
+        now = time.time()
+        _ts = getattr(self, "_stale_sweep_ts", None)
+        if _ts is None:
+            _ts = self._stale_sweep_ts = {}
+        for inst, p in list((live_by or {}).items()):
+            if now - float(_ts.get(inst, 0)) < STALE_CLOSE_SWEEP_INTERVAL_S:
+                continue
+            _ts[inst] = now
+            meta = self.st.get("positions", {}).get(inst)
+            if not meta:
+                meta = {"plan": M3_PLAN,
+                        "side": p.get("posSide") if p.get("posSide") in
+                                ("long", "short") else
+                                ("long" if float(p.get("pos") or 0) > 0
+                                 else "short")}
+            try:
+                _n, _sz, _remain = self.cancel_stale_close_orders(
+                    inst, meta, "stale_close_sweep", force=False)
+            except Exception as e:
+                self.log({"action": "stale_close_sweep_failed",
+                          "inst": inst, "error": str(e)[:150]})
+                continue
+            if _n > 0:
+                _tracked = self.st.get("positions", {}).get(inst)
+                if (_tracked and _tracked.get("tp")
+                        and _tracked.get("sl")
+                        and not self._algo_pending_exists(inst)):
+                    _saved = _tracked.get("sz")
+                    _tracked["sz"] = abs(float(p.get("pos") or 0)) or _saved
+                    try:
+                        _ok = self.place_algo_protection(inst, _tracked)
+                    finally:
+                        _tracked["sz"] = _saved
+                    self.log({"action": "protection_rehung_after_stale_sweep",
+                              "inst": inst, "ok": bool(_ok),
+                              "cancelled": _n, "sz_total": _sz})
+
     def cancel_pending_algos(self, inst, reason):
         """M2-2.20撤该币全部pending algo保护单并核回执。
         根源:BCH attach TP/SL全量+孤儿收养叠加standalone oco全量
@@ -4035,6 +4287,9 @@ class Engine:
             self.log({"action":"close_via_close_position_already_flat",
                       "inst":inst,"reason":reason})
             return []
+        # M3A-1.13 close-position前恒清同方向陈旧市价平仓单:
+        # 陈旧单占只减仓额度时备用通道同样被系统撤销零成交。
+        self.cancel_stale_close_orders(inst, meta, reason, force=True)
         _mgn=(_row or {}).get("mgnMode") or "isolated"
         body=close_position_body(
             inst,self.client.pos_mode(),meta["side"],_mgn,
@@ -4078,6 +4333,10 @@ class Engine:
         except Exception as e:
             self.log({"action":"protection_live_reprice_failed","inst":inst,
                       "error":str(e)[:120]})
+        # M3A-1.13重挂保护前清超时陈旧市价平仓单:占只减仓额度
+        # 时algo保护也挂不上/被撤;只撤超TTL零成交单,不误撤在途。
+        self.cancel_stale_close_orders(inst, meta, "replace_protection",
+                                       force=False)
         # M2-2.20恒先撤旧保护再挂新:单份保护不变量,防收养/保本/
         # 收紧多路径叠加全量algo占用reduce-only额度堵死平仓。
         self.cancel_pending_algos(inst, "replace_protection")
@@ -4701,6 +4960,11 @@ class Engine:
                       "plan": meta.get("plan"), "reason": reason,
                       "sz_requested": sz, "sz_live": _live_sz})
             sz = _live_sz
+        # M3A-1.13平仓/落袋前恒清同方向陈旧市价只减仓挂单:
+        # DOT 1080+847两条零成交市价平空单占满1927全仓额度,
+        # 新落袋单被系统自动撤销。先清普通委托再撤algo保护。
+        _stale_n, _stale_sz, _stale_remain = \
+            self.cancel_stale_close_orders(inst, meta, reason, force=True)
         # M2-2.20平仓前恒撤全部pending algo:BCH保护单叠加占用
         # reduce-only额度致平仓单canceled零成交;撤后额度释放。
         _algos_cancelled, _algo_sz = self.cancel_pending_algos(inst, reason)
@@ -4755,6 +5019,9 @@ class Engine:
                 time.sleep(0.4)
         if (_remain is None or _remain > _expect + max(1e-8, _live_sz * 0.0001)) \
                 and sz < _live_sz - max(1e-8,_live_sz*0.0001):
+            # M3A-1.13 IOC备用前恒撤刚挂住的市价平仓单并复查释放:
+            # 不撤则IOC同被只减仓额度堵死,且市价单继续挂着积压。
+            self.cancel_stale_close_orders(inst, meta, reason, force=True)
             # M3A-1.9部分平(落袋/trim)市价单canceled零成交备用通道:
             # IOC限价穿盘口0.3%再核余量;close-position只平全仓,
             # 部分平恒不得冒用。DOT pocket 270张连撤8次即此根源类。
@@ -4856,6 +5123,8 @@ class Engine:
                 and sz >= _live_sz - max(1e-8,_live_sz*0.0001):
             # M3A-1.8市价平仓单canceled零成交(DOT强平10次)恒走
             # close-position备用通道再核余量,不原样重试被撤单。
+            # M3A-1.13备用前恒清挂住的市价平仓单(_close_via内再清)。
+            self.cancel_stale_close_orders(inst, meta, reason, force=True)
             try:
                 self._close_via_close_position(inst, meta, reason)
                 for _try2 in range(3):
@@ -4898,6 +5167,10 @@ class Engine:
                       "pos_side": _body.get("posSide"),
                       "reduce_only": _body.get("reduceOnly"),
                       "td_mode": _body.get("tdMode")})
+            # M3A-1.13零成交终局前恒撤自己挂住的市价平仓单:
+            # 不撤则退避期间占只减仓额度,下轮落袋继续被系统撤销,
+            # 且与下一单叠加占满全仓(DOT 1080+847=1927实证)。
+            self.cancel_stale_close_orders(inst, meta, reason, force=True)
             # M3A-1.9零成交终局前恒重挂余仓保护:平仓前已撤algo,
             # 旧版raise后余仓裸奔且protection_verified陈旧为True,
             # 后续落袋重试algo=0。重挂失败恒naked+隔离暂停开仓。
@@ -4976,6 +5249,13 @@ class Engine:
 
     # ---- 持仓管理：硬砍/落袋/加仓/轮动 ----
     def manage_positions(self, live_by):
+        # M3A-1.13先巡扫超时陈旧市价平仓单(30s必撤):落袋退避/
+        # 无新平仓意图期间也不让陈旧单占只减仓额度堵死后续动作。
+        try:
+            self.sweep_stale_close_orders(live_by)
+        except Exception as e:
+            self.log({"action": "stale_close_sweep_cycle_failed",
+                      "error": str(e)[:150]})
         # 急跌预检：先硬砍全部 live 仓，再做慢动作
         for inst, meta in list(self.st["positions"].items()):
             p = live_by.get(inst)
@@ -7018,6 +7298,31 @@ class Engine:
         return time.monotonic() - started
 
     def maybe_update(self):
+        # M3A-1.13本地更新点优先(5s节流,秒级生效),失败回退GitHub。
+        now = time.time()
+        if now - float(getattr(self, "_local_update_last", 0)) >= 5:
+            self._local_update_last = now
+            try:
+                payload, code_or_why, udir = read_local_update(
+                    local_update_dirs(HERE), ENGINE_VERSION)
+            except Exception as e:
+                payload, code_or_why, udir = None, f"local_update_error:{e}", None
+            if payload is not None:
+                self.log({"action": "local_update_found",
+                          "from": ENGINE_VERSION,
+                          "to": payload.get("version"), "dir": udir})
+                if self.apply_update(payload, code_or_why):
+                    self.log({"action": "local_update_applied",
+                              "to": payload.get("version"), "dir": udir})
+                    return True
+                self.log({"action": "local_update_apply_failed_fallback_github",
+                          "to": payload.get("version"), "dir": udir})
+            elif code_or_why != "local_update_absent":
+                # 无效本地更新只在原因变化时报,防每5s刷日志;仍回退GitHub
+                if getattr(self, "_local_update_why", None) != code_or_why:
+                    self._local_update_why = code_or_why
+                    self.log({"action": "local_update_invalid_fallback_github",
+                              "why": code_or_why, "dir": udir})
         return self.updater.maybe_update()
     def apply_update(self, payload, code, target=None):
         version = str((payload or {}).get("version") or "")

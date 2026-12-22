@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3-3.0"
+ENGINE_VERSION = "M3-3.1"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -423,6 +423,44 @@ def _hist_strong_evidence(h, meta, opened_ms):
         return True
     entry=float(meta.get("price") or 0); oavg=float(h.get("openAvgPx") or 0)
     return bool(entry and oavg and abs(oavg-entry)/entry<=0.02)
+
+# M3-3.1入账隔离(NEAR探针planned_risk约1.45却入账-7.9251旧posId):
+# 根源类:①M3重置清counted_pos_ids后历史池含M2旧行;②pending不带
+# round/planned_risk/side/price;③book_history无cTime校验、attempts>=30
+# 放行posId不符、最早候选兜底。不变量:入账恒posId匹配(有则必等)
+# +cTime/uTime在本轮开仓后(120s容差)+方向/均价强证据;无posId须
+# cTime与均价双强证据;亏损超planned_risk容差(2x+0.5U)隔离待核
+# 不入账不改账,等人工/后续强证据,绝不自动补账。
+def _round_start_ms(st):
+    return _iso_ms((st or {}).get("m3_started_at")) if (st or {}).get("round")=="M3" else 0
+
+def _booking_isolation_reason(h, item, st=None):
+    item=item or {}; opened_ms=_iso_ms(item.get("opened_at"))
+    floor_ms=max(opened_ms, _round_start_ms(st))
+    ctime=int(h.get("cTime") or 0); utime=int(h.get("uTime") or 0)
+    if item.get("round") and st and st.get("round") and item["round"]!=st["round"]:
+        return "round_mismatch"
+    if item.get("pos_id") and str(h.get("posId") or "")!=str(item["pos_id"]):
+        return "pos_id_mismatch"
+    if not utime or (floor_ms and utime<=floor_ms):
+        return "uTime_not_after_round_open"
+    if not ctime:
+        return "cTime_missing_weak_evidence"
+    if floor_ms and ctime<floor_ms-120000:
+        return "cTime_before_round_open"
+    meta={"price":item.get("price") or item.get("entry_price"),"side":item.get("side")}
+    if not _hist_matches_meta(h, meta, opened_ms):
+        return "direction_or_open_avg_mismatch"
+    if not item.get("pos_id"):
+        entry=float(meta["price"] or 0); oavg=float(h.get("openAvgPx") or 0)
+        _ctime_close = bool(opened_ms and abs(ctime-opened_ms)<=300000)
+        if not ((entry and oavg and abs(oavg-entry)/entry<=0.02) or _ctime_close):
+            return "no_pos_id_weak_evidence"
+    planned=float(item.get("planned_risk") or 0)
+    pnl=float(h.get("realizedPnl") or 0)
+    if planned>0 and pnl < -(planned*2+0.5):
+        return "loss_exceeds_planned_risk_tolerance"
+    return ""
 
 # M2-2.3落袋即时入账(证据:北ALGO pocket_quarter upl+18.803未进
 # realized_cum、pending0,权益中途低估且不可见;南SOL pocket+1.085同类)。
@@ -1043,6 +1081,10 @@ class SafeLedger(Ledger):
             self.drop_pocket_pendings(inst)
         self.st["pending_realized"].append(
             {"inst": inst, "plan": meta.get("plan"), "opened_at": meta.get("opened_at"),
+             "round": meta.get("round") or self.st.get("round"),
+             "planned_risk": meta.get("planned_risk"), "risk_budget": meta.get("risk_budget"),
+             "m3_kind": meta.get("m3_kind"), "side": meta.get("side"),
+             "price": meta.get("price"), "entry_price": meta.get("price"),
              "margin_est": meta.get("margin_est"), "notional": meta.get("notional"),
              "leverage": meta.get("leverage"),
              "queued_at": now_iso(), "est_pnl": est_pnl, "attempts": 0,
@@ -1138,7 +1180,8 @@ class SafeLedger(Ledger):
             _stale_pos = False
             _opened0 = _iso_ms(item.get("opened_at"))
             _hh=[h for h in hist_rows if item.get("pos_id") and str(h.get("posId") or "")==str(item.get("pos_id"))
-                 and int(h.get("uTime") or 0) > _opened0]
+                 and int(h.get("uTime") or 0) > _opened0
+                 and not _booking_isolation_reason(h, item, self.st)]
             if not _hh:
                 # M2-2.21存量held核销:BCH终局已由missing路径入账
                 # (counted),pending的pos_id缺失/错位时旧版匹配不上
@@ -1148,9 +1191,10 @@ class SafeLedger(Ledger):
                 _hh=[h for h in hist_rows if h.get("instId") == item["inst"]
                      and int(h.get("uTime") or 0) > _opened0
                      and _hist_counted(counted, h, _opened0)
+                     and not _booking_isolation_reason(h, item, self.st)
                      and _full_close_evidence(h, item.get("close_sz")) is True]
             if item.get("pos_id") and not _hh:
-                item["pos_id"] = None; _stale_pos = True  # 旧posId无新历史,清掉匹配新行
+                pass  # M3-3.1:posId恒不清除兜底,无强证据历史宁待核不误配
             if _hh and not _hist_counted(counted, _hh[0], _iso_ms(item.get("opened_at"))):
                 _stale_pos = True  # posId复用的新交易,走正常匹配入账
             if not _stale_pos and _hh and _hist_counted(counted, _hh[0], _iso_ms(item.get("opened_at"))):
@@ -1199,8 +1243,7 @@ class SafeLedger(Ledger):
                     continue
                 if _hist_counted(counted, h, opened_ms):
                     continue
-                if (item.get("pos_id") and int(item.get("attempts") or 0) < 30
-                        and str(h.get("posId") or "") != str(item["pos_id"])):
+                if _booking_isolation_reason(h, item, self.st):
                     continue
                 u_time = int(h.get("uTime") or 0)
                 if u_time <= opened_ms:
@@ -1208,8 +1251,7 @@ class SafeLedger(Ledger):
                 # 不用 queued_at 做时间窗：TP/SL 可能在漏报确认前很久已全平，
                 # 历史 uTime 早于排队时间是常态，旧窗把真历史全过滤掉致pending积压。
                 # 防错配靠 opened_at 下界+posId+全平证据+最早候选。
-                if (int(item.get("attempts") or 0) < 30
-                        and _full_close_evidence(h, item.get("close_sz")) is False):
+                if _full_close_evidence(h, item.get("close_sz")) is False:
                     continue
                 cand.append(h)
             if cand:
@@ -1271,11 +1313,26 @@ class SafeLedger(Ledger):
                 self.resolve_full_pendings(item["inst"], plan,
                     "pending_realized_booked", pnl_total, h0.get("posId"))
             else:
+                _iso=[(h,_booking_isolation_reason(h,item,self.st)) for h in hist_rows
+                      if h.get("instId")==item["inst"] and _booking_isolation_reason(h,item,self.st)
+                      and int(h.get("uTime") or 0)>opened_ms]
+                if _iso and not item.get("booking_quarantined"):
+                    item["booking_quarantined"]=True
+                    item["quarantine_reason"]=_iso[0][1]
+                    self.log({"action":"booking_quarantined_pending","plan":item.get("plan"),
+                              "inst":item["inst"],"posId":_iso[0][0].get("posId"),
+                              "pending_pos_id":item.get("pos_id"),"round":item.get("round"),
+                              "planned_risk":item.get("planned_risk"),
+                              "history_realized_pnl":float(_iso[0][0].get("realizedPnl") or 0),
+                              "history_cTime":_iso[0][0].get("cTime"),
+                              "history_uTime":_iso[0][0].get("uTime"),
+                              "reason":_iso[0][1],"realized_pnl":None,
+                              "amount_status":"隔离待核:不入账"})
                 item["attempts"] = int(item.get("attempts") or 0) + 1
                 # 同币历史行全部已入账且卡100轮以上：这是无posId的重复pending，
                 # 真盈亏已在账上，丢弃防永久积压（不估算、不重复入账）。
                 same = [h for h in hist_rows if h.get("instId") == item["inst"]]
-                if (item["attempts"] >= 100 and same and all(
+                if (item["attempts"] >= 100 and not item.get("booking_quarantined") and same and all(
                         _hist_counted(counted, h, opened_ms) for h in same)):
                     self.st["pending_realized"].remove(item)
                     self.st.setdefault("fee_pre_counted", {}).pop(item["inst"], None)
@@ -1292,7 +1349,7 @@ class SafeLedger(Ledger):
                               "realized_pnl": round(sum(float(h.get("realizedPnl") or 0) for h in same),4),
                               "amount_status": "已入账金额回传"})
                     continue
-                if item["attempts"] >= 150:
+                if item["attempts"] >= 150 and not item.get("booking_quarantined"):
                     # 用户下令删历史旧pending：卡150轮以上匹配不上直接丢弃，不估算入账
                     # 落袋已入账部分保留在realized,只清登记防扣到重开新仓;
                     # 未入账落袋pending保留,fills对账仍可真实入账。
@@ -1963,9 +2020,11 @@ class Engine:
             # M2-2.10滚动1h费/毛利事件:fee只记一次(booked行记,pocket等
             # fee_counted_elsewhere重复行不记);毛利只记booked正收益,
             # already_counted drop不重复计。真实+推算费都计入磨损。
-            if obj.get("fee") and obj.get("plan") and not obj.get("fee_counted_elsewhere"):
+            _fee_ev_amt = float(obj.get("fee_added_to_cum") or 0) if _booked else (
+                abs(float(obj["fee"])) if obj.get("fee") and not obj.get("fee_counted_elsewhere") else 0)
+            if _fee_ev_amt > 0 and obj.get("plan"):
                 _ev=self.st.setdefault("fee_events",{}).setdefault(obj["plan"],[])
-                _ev.append([time.time(),abs(float(obj["fee"]))])
+                _ev.append([time.time(),round(_fee_ev_amt,6)])
                 del _ev[:-200]
             # M3费用闸:近1h真实费单独记(推算不计);booked行只记
             # fee_added_to_cum差额,防与open/close真实费双记。
@@ -2484,6 +2543,20 @@ class Engine:
                 if _full_close_evidence(h, meta.get("sz")) is not True:
                     continue
                 if not _hist_matches_meta(h, meta, opened_ms):
+                    continue
+                _item={**meta,"round":meta.get("round") or self.st.get("round"),
+                       "price":meta.get("price")}
+                if _booking_isolation_reason(h, _item, self.st):
+                    if not meta.get("booking_quarantined"):
+                        meta["booking_quarantined"]=True
+                        self.log({"action":"booking_quarantined_missing","plan":meta.get("plan"),
+                                  "inst":inst,"posId":h.get("posId"),
+                                  "pending_pos_id":meta.get("pos_id"),
+                                  "planned_risk":meta.get("planned_risk"),
+                                  "history_realized_pnl":float(h.get("realizedPnl") or 0),
+                                  "history_cTime":h.get("cTime"),"history_uTime":h.get("uTime"),
+                                  "reason":_booking_isolation_reason(h,_item,self.st),
+                                  "realized_pnl":None,"amount_status":"隔离待核:不入账"})
                     continue
                 rows.append(h)
             if not rows:
@@ -4814,7 +4887,7 @@ class Engine:
         _m3_started = self.st.get("m3_started_at")
         _recent_m3 = [r for r in self.recent[-80:]
                       if _m3_started and str(r.get("ts") or "") >= _m3_started]
-        snap = {"round": M3_ROUND, "strategy": "M3-3.0", "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
+        snap = {"round": M3_ROUND, "strategy": VERSION, "data_policy": "real_only", "version": VERSION, "heartbeat": now_iso(), "updated_at": now_iso(),
                 "simulated": True, "dry_run": self.cfg.dry_run,
                 "deadline": M3_DEADLINE_ISO, "deadline_ts": M3_DEADLINE_TS,
                 "m3_started_at": _m3_started,

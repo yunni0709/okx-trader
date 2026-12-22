@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.27"
+ENGINE_VERSION = "M2-2.28"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,23 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.28闪开闪平/亏损冷却满额重开(10:34巡检:北NEAR10:30:19
+# 开空25x保证金114.92,1m_mom+0.00093逆空,2秒crash_de_risk
+# 浮亏-11.97破线11.51,6秒平仓入账-4.1881真实费2.8791占69%;
+# ARB10:01亏-6.2244入账,冷却到期约30分钟后满保证金120/满
+# 名义3000重开,3.5分钟浮亏-9.3677逼近SL)。根源类:①开仓
+# 只看score强弱,逆向1m动量已被价格验证仍满额进场;②crash
+# 线无开仓预演,且单仓crash(10%保证金)绕过硬砍60秒宽限,
+# mark尖峰即秒平纯烧往返费(入账价损仅约1.3,尖峰已回落);
+# ③输家冷却只管等待不管仓位,到期即恢复满额,亏了还满额投。
+# 不变量:①逆1m动量>=0.08%不开、>=0.04%保证金减半(候选
+# 全路径,diag记adverse_1m_momentum);②开仓前以压力波动
+# max(逆动量,0.5ATR,0.1%)预演开仓后同向crash线,同向已破
+# 线不开、压力破线降至x0.35仍破线不开;crash受害仓恒享与
+# 硬砍同宽限(开仓<60秒除非浮亏>20%保证金灾难不砍);
+# ③输家(硬砍/pending入账/轮动净亏)冷却后4h内首次重开恒
+# 探针仓:保证金<=单仓帽x0.35且下限不得顶回,探针成功开仓
+# 即消费(probe_opened_ts),再亏重新冷却+再探针,不满额复投。
 # M2-2.27 abort绕过pending账本(09:44巡检:北NEAR开仓保护单
 # sCode51302失败,09:43:45 no_protection_abort真实平仓费0.7337
 # 已进真实费累计,但无open行、无pending_queued、realized未变、
@@ -605,6 +622,74 @@ def recent_loser_cooldown(st, inst, now=None):
     rec = (st.get("hard_cut_history") or {}).get(inst) or {}
     return now < float(rec.get("until") or 0)
 
+ADVERSE_MOM_BLOCK = 0.0008   # 逆1m动量>=0.08%/5m不开(NEAR+0.093%逆空)
+ADVERSE_MOM_HALVE = 0.0004   # >=0.04%保证金减半,等动量衰减再满额
+LOSER_PROBE_FACTOR = 0.35    # 输家冷却后首次重开探针仓帽(单仓帽x0.35)
+LOSER_PROBE_WINDOW_S = 4 * 3600
+
+def adverse_momentum_terms(sig):
+    """M2-2.28逆1m动量闸(纯函数):score含mom1权重1.0,但强信号
+    score-0.17可把逆向动量淹没,价格已逆向急拉仍满额开空,
+    2秒crash秒平。动量方向与开仓方向相反即逆向:>=0.08%不开
+    (顺势管理strong线0.15%之半,已是明确逆风),>=0.04%减半。
+    返回(ok,size_factor,adverse_mom)。"""
+    mom = float((sig.get("mtf") or {}).get("1m_mom") or 0)
+    aligned = mom * (1 if sig.get("side") == "long" else -1)
+    adverse = -aligned
+    if adverse >= ADVERSE_MOM_BLOCK:
+        return False, 0.0, adverse
+    if adverse >= ADVERSE_MOM_HALVE:
+        return True, 0.5, adverse
+    return True, 1.0, adverse
+
+def loser_probe_terms(st, inst, now=None):
+    """M2-2.28输家冷却后探针(纯函数):硬砍/pending入账亏损
+    (hard_cut_history)或轮动净亏(rotate_cooldown_history
+    pnl<0)后4h内首次重开恒探针仓,冷却只管等待、探针管仓位,
+    到期不满额复投(ARB亏-6.22后30分钟满额120重开)。探针
+    成功开仓记probe_opened_ts消费本次资格;探针再亏更新
+    last_ts,重新冷却后再探针。返回(is_probe,factor)。"""
+    now = now or time.time()
+    for key in ("hard_cut_history", "rotate_cooldown_history"):
+        rec = (st.get(key) or {}).get(inst) or {}
+        if key == "rotate_cooldown_history":
+            pnl = rec.get("pnl")
+            if pnl is None or float(pnl) >= 0:
+                continue
+        last = float(rec.get("last_ts") or 0)
+        if (last and now - last <= LOSER_PROBE_WINDOW_S
+                and float(rec.get("probe_opened_ts") or 0) < last):
+            return True, LOSER_PROBE_FACTOR
+    return False, 1.0
+
+def crash_presim_terms(rows, new_margin, new_notional, stress_pct):
+    """M2-2.28开仓crash线预演(纯函数):rows=同计划同方向存量
+    [(upl,margin)]。以压力波动stress_pct模拟新仓开仓后浮亏,
+    恒与crash_de_risk同线(max(6,同向保证金10%))比较:存量
+    同向已破线(减仓未执行)不开新仓火上浇油;压力破线先降至
+    x0.35探针再预演,仍破线不开。返回(ok,factor,diag)。"""
+    exist_upl = sum(float(r[0] or 0) for r in rows or [])
+    exist_margin = sum(float(r[1] or 0) for r in rows or [])
+    exist_line = max(6.0, exist_margin * 0.10)
+    diag = {"exist_upl": round(exist_upl, 2),
+            "exist_margin": round(exist_margin, 1),
+            "exist_line": round(exist_line, 2),
+            "stress_pct": round(float(stress_pct or 0), 5)}
+    if rows and exist_upl <= -exist_line:
+        diag["why"] = "same_side_already_below_crash_line"
+        return False, 0.0, diag
+    for factor in (1.0, LOSER_PROBE_FACTOR):
+        total_upl = exist_upl - float(new_notional or 0) * factor \
+            * float(stress_pct or 0)
+        total_margin = exist_margin + float(new_margin or 0) * factor
+        line = max(6.0, total_margin * 0.10)
+        diag.update(stress_total_upl=round(total_upl, 2),
+                    stress_line=round(line, 2), factor=factor)
+        if total_upl > -line:
+            return True, factor, diag
+    diag["why"] = "stress_below_crash_line"
+    return False, 0.0, diag
+
 def fail_line_guard_terms(equity, plan_name):
     """失败线守卫分档:按eq/fail_line比。南60:<=66停开/<=75降仓
     (2仓x0.35)/<=90谨慎(3仓x0.6);北300:330/375/450同理。
@@ -1076,15 +1161,26 @@ def crash_de_risk_candidates(rows):
     (单仓硬砍线已是15%保证金约3-5U),DOT落袋盈利仓被连带全平。
     不变量:①触发线=max(南6/北40下限由调用方给,同向保证金10%),噪声不触发;
     ②只砍单仓浮亏<=-8%保证金的深亏仓,盈利/微亏顺势仓永不被crash连带;
-    ③一次只砍最差1仓,下一轮再评估,禁止集体平仓。返回(inst列表,诊断dict)。"""
+    ③一次只砍最差1仓,下一轮再评估,禁止集体平仓。返回(inst列表,诊断dict)。
+    M2-2.28④受害仓恒享硬砍同宽限:rows可带第4元age_s,开仓<60秒
+    除非浮亏>20%保证金(灾难)不砍——单仓crash线10%保证金比硬砍
+    15%更紧且无宽限,NEAR开仓2秒mark尖峰-11.97被秒平,入账价损
+    仅约1.3尖峰已回落,往返费占亏损69%纯磨损。"""
     total_upl=sum(r[0] for r in rows); total_margin=sum(r[2] for r in rows)
     line=max(6.0, total_margin*0.10)
     diag={"total_upl":round(total_upl,2),"total_margin":round(total_margin,1),
           "line":round(line,2)}
     if total_upl > -line:
         return [], diag
-    deep=sorted([r for r in rows if r[2]>0 and r[0] <= -r[2]*0.08])
+    def _age_ok(r):
+        age = float(r[3]) if len(r) > 3 and r[3] is not None else 9999
+        return age >= 60 or r[0] <= -r[2] * 0.20
+    deep=sorted([r for r in rows if r[2]>0 and r[0] <= -r[2]*0.08
+                 and _age_ok(r)])
     diag["deep_losers"]=[r[1] for r in deep]
+    diag["fresh_excluded"]=[r[1] for r in rows
+                            if r[2]>0 and r[0] <= -r[2]*0.08
+                            and not _age_ok(r)]
     return ([deep[0][1]] if deep else []), diag
 
 
@@ -2930,8 +3026,15 @@ class Engine:
         # 盈利顺势仓永不连带;单仓深亏仍有15%硬砍线兜底。
         for plan_name in ("beitianmen", "nantianmen"):
             for side in ("long", "short"):
+                def _age_s(m):
+                    try:
+                        return time.time() - datetime.datetime.fromisoformat(
+                            m.get("opened_at") or "").timestamp()
+                    except Exception:
+                        return 9999
                 rows = [(float(live_by[i].get("upl") or 0), i,
-                         float(live_by[i].get("margin") or m.get("margin_est") or 0))
+                         float(live_by[i].get("margin") or m.get("margin_est") or 0),
+                         _age_s(m))
                         for i, m in self.st["positions"].items()
                         if m["plan"] == plan_name and m["side"] == side and i in live_by]
                 if not rows:
@@ -3712,6 +3815,18 @@ class Engine:
                 _rej[coin]="funding_crowded"; continue
             if crowded > 0.0005:
                 sig["size_factor"] *= 0.5     # 资金费拥挤
+            # M2-2.28逆1m动量闸:强score不得淹没已验证的逆风
+            _mom_ok, _mom_f, _adverse = adverse_momentum_terms(sig)
+            sig["adverse_mom"] = round(_adverse, 5)
+            if not _mom_ok:
+                _rej[coin]=f"adverse_1m_momentum:{_adverse:.5f}"; continue
+            sig["size_factor"] *= _mom_f
+            # M2-2.28输家冷却后首次重开探针(豁免小仓已x0.25不叠乘)
+            if not (_cd_exempt or _cap_exempt):
+                _probe, _probe_f = loser_probe_terms(self.st, inst)
+                if _probe:
+                    sig["loser_probe"] = True
+                    sig["size_factor"] *= _probe_f
             cands.append(sig)
         cands.sort(key=lambda s: -abs(s["score"]))
         # 北震荡市无强信号抬门槛
@@ -3859,11 +3974,46 @@ class Engine:
                 # 高杠杆只减小保证金不放大敞口,硬砍亏损上限不随杠杆放大
                 _notional_cap = notional_cap_for(plan_name, sig["inst"].split("-")[0])  # M2-2.16 sizing与下单同帽
                 margin = min(margin, _notional_cap / lev)
+                # M2-2.28探针帽恒在定额后执行:size_factor可被预算/
+                # 下限顶回,保证金<=单仓帽x0.35才是可核不变量
+                _probe_cap = plan["max_margin"] * LOSER_PROBE_FACTOR \
+                    if sig.get("loser_probe") else None
+                if _probe_cap:
+                    margin = min(margin, _probe_cap)
+                # M2-2.28开仓crash线预演:存量同向+新仓压力浮亏
+                _same_rows = [
+                    (float(live_by[_i].get("upl") or 0) if _i in live_by else 0.0,
+                     float(_m.get("margin_est") or 0))
+                    for _i, _m in self.st["positions"].items()
+                    if _m["plan"] == plan_name and _m["side"] == sig["side"]]
+                _stress = max(float(sig.get("adverse_mom") or 0),
+                              min(float(sig.get("atr_pct") or 0), 0.012) * 0.5,
+                              0.001)
+                _pre_ok, _pre_f, _pre_diag = crash_presim_terms(
+                    _same_rows, margin, margin * lev, _stress)
+                if not _pre_ok:
+                    self.log({"action": "open_skip_crash_presim",
+                              "plan": plan_name, "inst": sig["inst"],
+                              "side": sig["side"],
+                              "margin": round(margin, 2), "leverage": lev,
+                              **_pre_diag})
+                    _blocked[sig["inst"].split("-")[0]] = "crash_presim_blocked"
+                    continue
+                if _pre_f < 1.0:
+                    margin *= _pre_f
+                    self.log({"action": "open_crash_presim_reduced",
+                              "plan": plan_name, "inst": sig["inst"],
+                              "side": sig["side"],
+                              "margin": round(margin, 2), "leverage": lev,
+                              **_pre_diag})
                 min_margin = 20 if plan_name == "beitianmen" else 5
+                _floor_cap = _major_caps[1] if _major_caps else plan["max_margin"]
+                if _probe_cap:
+                    _floor_cap = min(_floor_cap, _probe_cap)
                 _mf_act, margin = margin_floor_terms(
                     margin, min_margin, lev, _notional_cap,
                     budget_left=budget_left,
-                    margin_cap=_major_caps[1] if _major_caps else plan["max_margin"])
+                    margin_cap=_floor_cap)
                 if _mf_act == "bump":
                     self.log({"action": "open_margin_bumped_to_floor", "plan": plan_name,
                               "inst": sig["inst"], "margin": margin,
@@ -3881,6 +4031,22 @@ class Engine:
                 try:
                     if self.open_position(plan_name, sig, margin, lev) is not False:
                         _opened.append(sig["inst"])
+                        if sig.get("loser_probe"):
+                            # M2-2.28探针资格消费:成功开仓才记,失败/
+                            # 拒单不消费,下轮仍探针不满额
+                            for _hk in ("hard_cut_history",
+                                        "rotate_cooldown_history"):
+                                _hrec = (self.st.get(_hk) or {}).get(sig["inst"])
+                                if _hrec is not None:
+                                    _hrec["probe_opened_ts"] = time.time()
+                            self.log({"action": "open_loser_probe",
+                                      "plan": plan_name, "inst": sig["inst"],
+                                      "side": sig["side"],
+                                      "margin": round(margin, 2),
+                                      "margin_cap": round(
+                                          plan["max_margin"]
+                                          * LOSER_PROBE_FACTOR, 2),
+                                      "leverage": lev})
                     else:
                         _blocked[sig["inst"].split("-")[0]] = "open_refused"
                 except Exception as e:

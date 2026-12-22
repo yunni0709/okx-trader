@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M2-2.25"
+ENGINE_VERSION = "M2-2.26"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -24,6 +24,20 @@ def _validate_update_payload_m2(payload):
     return True, "ok"
 _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地updater.py只认M1-,引擎放行M2
 
+# M2-2.26周期超时chosen全挡(09:34巡检:北chosen五币全
+# cycle_time_budget_exceeded,remaining_s=-16.43,开仓令牌0/24
+# 保证金未触顶,零仓闲置106m)。根源类:北扩池36+兜底约45币,
+# 每币signal串行6路HTTP(15m/1D/1H/30m/1m/funding)+instrument
+# 逐币串行,评估阶段吃光open_new给的60s,chosen形成时已超时,
+# 下轮信号缓存60s又过期重演=评估饿死执行。不变量:①候选
+# instrument+signal有界并行预取(8线程/计划),评估恒留执行
+# 预留;预取超时币记signal_eval_timeout_deferred顺延,不串行
+# 补取拖死整轮,已完成候选照常chosen。②signal分量分级缓存
+# (1D900s/1H180s/30m90s/funding180s/15m与1m20s),慢变量不
+# 每轮重取。③chosen已形成且信号新鲜(<=120s)时,评估超时
+# 不得全挡:执行截止=max(周期deadline,形成时+45s宽限),
+# budget.cycle_time记execution_deadline/grace_s可审计;信号
+# 陈旧记stale_signal_deferred不开。南北scan加锁防双份扫盘。
 # M2-2.25 chosen阻挡原因不全/预算口径混读(09:14巡检:北chosen=
 # [NEAR,OP,BNB,XLM,AAVE]仅NEAR有cycle_budget,余4币无原因;
 # 且cycle_budget与近1h开仓0并存未解释)。根源类:chosen循环首币
@@ -1190,9 +1204,25 @@ def chosen_outcome_reasons(chosen_insts, opened_insts, blocked):
             out[coin] = "not_attempted_unrecorded"
     return out
 
+OPEN_EVAL_RESERVE_S = 15.0   # 评估恒留执行预留,防chosen形成即超时
+OPEN_EXEC_GRACE_S = 45.0     # chosen已形成后执行宽限(信号新鲜才给)
+SIGNAL_PREFETCH_WORKERS = 8  # 每计划有界并行,南北合计<=16路公开行情
+SIGNAL_MAX_AGE_S = 120.0     # 执行时信号陈旧上限,超限不开不赌旧信号
+
+def open_execution_deadline(deadline_ts, now, chosen_count):
+    """M2-2.26执行截止(纯函数):评估超时不得把已形成chosen全挡;
+    有chosen时执行截止至少now+宽限,无chosen不延长。返回
+    (execution_deadline_ts, grace_s)。"""
+    now = float(now); deadline_ts = float(deadline_ts)
+    if not chosen_count:
+        return deadline_ts, 0.0
+    exec_ts = max(deadline_ts, now + OPEN_EXEC_GRACE_S)
+    return exec_ts, round(max(0.0, exec_ts - deadline_ts), 3)
+
 def open_budget_audit(deadline_ts, now, opens_last_hour=None,
                       effective_cap=None, budget_total=None,
-                      used_margin=None, budget_left=None, fee_tier=None):
+                      used_margin=None, budget_left=None, fee_tier=None,
+                      execution_deadline_ts=None, execution_grace_s=None):
     """M2-2.25预算三口径审计(纯函数):cycle_time=单轮周期时间预算
     (CYCLE_BUDGET_S/deadline),open_rate=近1h开仓令牌,margin=保证金
     部署预算;三者分开记,防cycle_budget与开仓0混读成矛盾。
@@ -1201,7 +1231,11 @@ def open_budget_audit(deadline_ts, now, opens_last_hour=None,
     audit = {"cycle_time": {
                  "deadline_ts": round(float(deadline_ts), 3),
                  "remaining_s": round(float(deadline_ts) - now, 3),
-                 "exceeded": now > float(deadline_ts)},
+                 "exceeded": now > float(deadline_ts),
+                 "execution_deadline_ts": (
+                     round(float(execution_deadline_ts), 3)
+                     if execution_deadline_ts is not None else None),
+                 "execution_grace_s": execution_grace_s},
              "open_rate": {"opens_last_hour": opens_last_hour,
                            "effective_cap": effective_cap,
                            "fee_tier": fee_tier},
@@ -1346,6 +1380,9 @@ class Engine:
                     queued_before_ms=_iso_ms(_r.get("ts")))
         self.market = MarketCache(client)
         self._sig_cache, self._inst_cache = {}, {}
+        self._sig_part_cache = {}  # M2-2.26 signal分量分级缓存
+        self._cache_lock = threading.Lock()
+        self._scan_lock = threading.Lock()
         self._scan_cache = (0, [])
         self.paused_open = False      # GUI: 暂停开仓
         self.close_only = False       # GUI: 只平仓模式
@@ -1554,6 +1591,14 @@ class Engine:
         return None
 
     def scan_universe(self):
+        # M2-2.26南北并行同轮扫盘加锁:后到者等首份结果走8s缓存,
+        # 不双份tickers/simulated_coins挤占周期
+        _lock = getattr(self, "_scan_lock", None)
+        if _lock is None:
+            _lock = self._scan_lock = threading.Lock()
+        with _lock:
+            return self._scan_universe_locked()
+    def _scan_universe_locked(self):
         at, rows = self._scan_cache
         if rows and time.time() - at < 8:
             return rows
@@ -1579,25 +1624,59 @@ class Engine:
         return self.market.mark_px(inst)
 
     def instrument(self, inst):
-        if inst not in self._inst_cache:
-            self._inst_cache[inst] = self.client.instrument(inst)
-        return self._inst_cache[inst]
+        _cache = getattr(self, "_inst_cache", None)
+        if _cache is None:
+            _cache = self._inst_cache = {}
+        if inst not in _cache:
+            _spec = self.client.instrument(inst)  # 并行预取时锁外取数
+            _lock = getattr(self, "_cache_lock", None)
+            if _lock is None:
+                _lock = self._cache_lock = threading.Lock()
+            with _lock:
+                _cache.setdefault(inst, _spec)
+        return _cache[inst]
 
+    def _sig_part(self, inst, kind, ttl, fetch):
+        """M2-2.26 signal分量缓存:慢变量(1D/1H/funding)长TTL,
+        快变量(15m/1m)短TTL;失败不缓存(防瞬时错误冻住趋势)。"""
+        _cache = getattr(self, "_sig_part_cache", None)
+        if _cache is None:
+            _cache = self._sig_part_cache = {}
+        _hit = _cache.get((inst, kind))
+        if _hit and time.time() - _hit[0] < ttl:
+            return _hit[1]
+        _val = fetch()
+        _lock = getattr(self, "_cache_lock", None)
+        if _lock is None:
+            _lock = self._cache_lock = threading.Lock()
+        with _lock:
+            _cache[(inst, kind)] = (time.time(), _val)
+        return _val
     def signal(self, inst):
-        cached = self._sig_cache.get(inst)
-        if cached and time.time() - cached[0] < 60:
+        _whole = getattr(self, "_sig_cache", None)
+        if _whole is None:
+            _whole = self._sig_cache = {}
+        cached = _whole.get(inst)
+        if cached and time.time() - cached[0] < 30:
             return cached[1]
-        rows = self.client.candles(inst)
-        def tf(bar, limit=40):
+        rows = self._sig_part(inst, "15m", 20,
+                              lambda: self.client.candles(inst))
+        def tf(bar, ttl, limit=40):
             try:
-                cc = [float(r[4]) for r in self.client.candles(inst, bar, limit)]
-                return ema(cc, 9) / ema(cc, 21) - 1
+                return self._sig_part(
+                    inst, bar, ttl,
+                    lambda: (lambda cc: ema(cc, 9) / ema(cc, 21) - 1)(
+                        [float(r[4]) for r in
+                         self.client.candles(inst, bar, limit)]))
             except Exception:
                 return 0.0
-        t1d, t1h, t30 = tf("1D"), tf("1H"), tf("30m")
+        t1d, t1h, t30 = tf("1D", 900), tf("1H", 180), tf("30m", 90)
         try:
-            c1 = [float(r[4]) for r in self.client.candles(inst, "1m", 10)]
-            mom1 = c1[-1] / c1[-6] - 1 if len(c1) >= 6 else 0.0
+            mom1 = self._sig_part(
+                inst, "1m", 20,
+                lambda: (lambda c1: c1[-1] / c1[-6] - 1
+                         if len(c1) >= 6 else 0.0)(
+                    [float(r[4]) for r in self.client.candles(inst, "1m", 10)]))
         except Exception:
             mom1 = 0.0
         mtf_add = t1d * 1.5 + t1h * 2 + t30 * 1.5 + mom1 * 1.0   # S3.3 多周期权重
@@ -1606,11 +1685,53 @@ class Engine:
                    mtf={"1d": round(t1d, 5), "1h": round(t1h, 5),
                         "30m": round(t30, 5), "1m_mom": round(mom1, 5)})
         try:
-            sig["funding"] = self.client.funding(inst)
+            sig["funding"] = self._sig_part(
+                inst, "funding", 180, lambda: self.client.funding(inst))
         except Exception:
             sig["funding"] = 0.0
-        self._sig_cache[inst] = (time.time(), sig)
+        _lock = getattr(self, "_cache_lock", None)
+        if _lock is None:
+            _lock = self._cache_lock = threading.Lock()
+        with _lock:
+            _whole[inst] = (time.time(), sig)
         return sig
+    def _prefetch_signals(self, insts, deadline_ts):
+        """M2-2.26候选并行预取:instrument+signal有界8线程,评估
+        截止=deadline-执行预留;超时未完成币顺延下轮(后台线程
+        完成会填充缓存),已完成照常评估,不串行补取饿死执行。
+        返回({inst:sig或Exception}, 超时inst集, stats)。"""
+        _t0 = time.time()
+        insts = list(dict.fromkeys(insts or []))
+        if not insts:
+            return {}, set(), {"requested": 0, "completed": 0,
+                               "timeout": 0, "workers": 0, "elapsed_s": 0}
+        from concurrent.futures import ThreadPoolExecutor, wait
+        _workers = min(SIGNAL_PREFETCH_WORKERS, len(insts))
+        _eval_deadline = float(deadline_ts) - OPEN_EVAL_RESERVE_S
+        def _fetch(inst):
+            try:
+                self.instrument(inst)  # 规格预取,失败留loop内_spec_ok判
+            except Exception:
+                pass
+            return self.signal(inst)
+        _ex = ThreadPoolExecutor(max_workers=_workers)
+        _futs = {_ex.submit(_fetch, i): i for i in insts}
+        _wait_s = max(0.05, _eval_deadline - time.time())
+        _done, _pending = wait(_futs, timeout=_wait_s)
+        _out, _timeout = {}, set()
+        for _f in _done:
+            try:
+                _out[_futs[_f]] = _f.result()
+            except Exception as e:
+                _out[_futs[_f]] = e
+        for _f in _pending:
+            _f.cancel()
+            _timeout.add(_futs[_f])
+        _ex.shutdown(wait=False, cancel_futures=True)
+        return _out, _timeout, {
+            "requested": len(insts), "completed": len(_out),
+            "timeout": len(_timeout), "workers": _workers,
+            "elapsed_s": round(time.time() - _t0, 3)}
 
     # ---- 持仓真相与对账 ----
     def adopt_orphans(self, live):
@@ -3190,7 +3311,7 @@ class Engine:
                     for n in ("nantianmen", "beitianmen")}
             for _pn, f in futs.items():
                 try:
-                    f.result(timeout=90)
+                    f.result(timeout=120)  # M2-2.26评估45+执行宽限45+下单余量
                 except Exception as e:
                     self.errors.append({"stage": "open_new", "error": str(e)[:150]})
                     # M2-2.25只覆盖出错计划diag,不抹另一计划本轮逐币结果
@@ -3311,6 +3432,26 @@ class Engine:
         min_score *= _guard[3]  # M2-2.22近线信号门槛抬高,弱信号不赌命
         cands = []
         _rej = {}  # M2-2.10逐币过滤原因diag
+        # M2-2.26并行预取:只取未被廉价硬闸(已持/拉黑/pending/
+        # 保证金抑制/重开间隔)挡下的币;spec/冷却豁免等仍loop内
+        # 权威判定,预取不改任何闸口径,只改取数方式
+        _prefetch_insts = []
+        for _coin in plan_coins:
+            _inst = _coin + "-USDT-SWAP"
+            if _inst in self.st["positions"] or self._is_blacklisted(_inst):
+                continue
+            if time.time() < float((self.st.get("margin_skip_until") or {}).get(_inst, 0)):
+                continue
+            if any(q.get("inst") == _inst
+                   for q in self.st.get("pending_realized") or []):
+                continue
+            if time.time() - self.st["last_open_ts"].get(
+                    plan_name + ":" + _inst, 0) < (
+                    300 if plan_name == "beitianmen" else 120):
+                continue
+            _prefetch_insts.append(_inst)
+        _prefetched, _prefetch_timeout, _eval_stats = \
+            self._prefetch_signals(_prefetch_insts, deadline_ts)
         # 候选必须用上面算出的动态 plan_coins（北扫盘top8/南固定池+机会币），
         # 遍历固定池等于动态扫盘从未生效。
         for coin in plan_coins:
@@ -3333,8 +3474,13 @@ class Engine:
                           if time.time() - t < 4 * 3600]
             _cap_hit = len(coin_opens) >= 3
             rec = self.st["hard_cut_history"].get(inst, {})
+            if inst in _prefetch_timeout:
+                _rej[coin] = "signal_eval_timeout_deferred"; continue
             try:
-                sig = self.signal(inst)
+                _pre = _prefetched.get(inst)
+                if isinstance(_pre, Exception):
+                    raise _pre
+                sig = _pre if _pre is not None else self.signal(inst)
             except Exception as e:
                 self.errors.append({"inst": inst, "error": str(e)[:120]})
                 if _cap_hit:
@@ -3453,6 +3599,7 @@ class Engine:
                     effective_cap=_eff_cap, budget_total=budget_total,
                     used_margin=used, budget_left=budget_left,
                     fee_tier=_fee_info["tier"]),
+                signal_eval=_eval_stats,
                 scan_top=[r["coin"] for r in scan[:12]])
             return
         weights = WEIGHTS[:len(chosen)]
@@ -3475,9 +3622,18 @@ class Engine:
             self.st["token_dedup_done"][plan_name] = True
         self.st["open_history"][plan_name] = hist
         _blocked = {}; _opened = []
+        # M2-2.26执行宽限:chosen已形成,评估超时不再全挡(09:34五币
+        # 全cycle_time_budget_exceeded);信号陈旧逐币挡,见下
+        _exec_deadline, _exec_grace = open_execution_deadline(
+            deadline_ts, time.time(), len(chosen))
         try:
             for _ci, (sig, w) in enumerate(zip(chosen, weights)):
-                if time.time() > deadline_ts:
+                if time.time() - float(sig.get("ts") or time.time()) \
+                        > SIGNAL_MAX_AGE_S:
+                    _blocked[sig["inst"].split("-")[0]] = \
+                        "stale_signal_deferred"
+                    continue
+                if time.time() > _exec_deadline:
                     # M2-2.25撞周期时间预算:当前+剩余chosen全记因(旧只记
                     # 首币break,余币无原因);与近1h开仓令牌无关,见budget
                     for _rest in chosen[_ci:]:
@@ -3607,7 +3763,10 @@ class Engine:
                 effective_cap=_eff_cap, budget_total=budget_total,
                 used_margin=_used_after,
                 budget_left=budget_total - _used_after,
-                fee_tier=_fee_info["tier"]),
+                fee_tier=_fee_info["tier"],
+                execution_deadline_ts=_exec_deadline,
+                execution_grace_s=_exec_grace),
+            signal_eval=_eval_stats,
             min_score=round(min_score, 6), fee_tier=_fee_info["tier"],
             scan_top=[r["coin"] for r in scan[:12]])
 

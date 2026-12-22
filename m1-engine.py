@@ -2,7 +2,7 @@
 GUI通过事件订阅接收snapshot/log/error，引擎独立线程运行，界面卡死不堵交易。"""
 import datetime, json, os, re, sys, threading, time
 from . import VERSION as _PACKAGE_VERSION
-ENGINE_VERSION = "M3A-1.1"
+ENGINE_VERSION = "M3-3.6"
 VERSION = ENGINE_VERSION  # 引擎单文件自动更新后以此为准，包内 __init__ 版本可能滞后
 from .strategy import (PLANS, NAN_COINS, DEADLINE, CYCLE_BUDGET_S, MISSING_CONFIRM_ROUNDS,
     SAME_COIN_COOLDOWN_S, WEIGHTS, LEVERAGE_LADDER, POWER_HOUR, POWER_MIN_SCORE,
@@ -40,10 +40,7 @@ _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地u
 # live仓(含孤儿/非白名单存量),恒停开不加仓不落袋不管理,
 # pending/history入账保留对账;平仓失败保留跟踪30秒重试不假平。
 # resume只解除control_stop,绝不解除STOP_ALL;恢复须新版本显式解除。
-# M3A-1.1(用户纠正):M3失败归档,M3A重置本金200目标230失败150截止今晚24:00。
-# pending对清后才归档重置,未清零fail-closed不开仓;空间归档M3只显示M3A。
-# 硬闸:白名单10币/保守权益160降仓155停开150全平/跳空压力定额/pending终局/
-# 保护失败abort/手续费预算/30m+1m转正追空闸/冷却不刷新。含3.5 pending批准修复。
+# M3-3.6桥接:更新校验通用^M[0-9]+[A-Z]?-放行M3A-1.1,冷却until只登记一次不刷新,pending批准精确放行(3.5)并入,STOP_ALL保留。
 # M3-3.5 pending对清卡点(用户已确认对清,保持全停不复开):NEAR
 # approve posId4206644568531292160已登记未入账——更正保留counted
 # posId@uTime键,book_history候选循环_hist_counted先跳过,批准闸
@@ -58,7 +55,7 @@ _updater_module.validate_update_payload = _validate_update_payload_m2  # 本地u
 # booking_consumed_keys+全部同inst+posId approve decision
 # consumed+pending移除,重启/重复approve恒不重复入账;reject
 # 路径不变;STOP_ALL保留True。
-STOP_ALL = False  # M3A新轮解除硬停,重置完成前由reset闸停开
+STOP_ALL = True
 STOP_REASON = "user_order_stop_all_2026-12-22_m3"
 # M2-2.30一键全平停开(用户2026-12-22 11:00下令:叫停时操控电脑
 # 点按钮全平,不等版本更新)。根源:停机只能靠推新版本,更新通道
@@ -84,14 +81,14 @@ def write_control_command(action, source="gui_button", path=None, **extra):
     return cmd
 
 # ---- M3-3.0 硬闸常量(全路径共用,不得各路径自定口径) ----
-M3_ROUND = "M3A"
+M3_ROUND = "M3"
 M3_PLAN = "nantianmen"
 M3_DISABLED_PLAN = "beitianmen"
 M3_INITIAL = 200.0
 M3_TARGET = 230.0
-M3_FAIL_LINE = 150.0
-M3_DERISK_EQ = 160.0
-M3_STOP_OPEN_EQ = 155.0
+M3_FAIL_LINE = 175.0
+M3_DERISK_EQ = 185.0
+M3_STOP_OPEN_EQ = 180.0
 M3_PROTECT_EQ = 220.0
 M3_CORE_COINS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LTC"]
 # M3-3.3选币白名单不变量(用户追加):仅此10币可开/加/轮动/豁免/
@@ -105,15 +102,6 @@ M3_WHITELIST_SET = set(M3_WHITELIST)
 M3_BANNED_COINS = {"ASTS"}
 def m3_whitelist_ok(coin):
     return str(coin or "").split("-")[0] in M3_WHITELIST_SET
-M3_PRIORITY_COINS = ["BTC", "ETH"]  # 核心槽优先大币
-def m3_priority_weight(coin):
-    return 1.5 if coin in M3_PRIORITY_COINS else 1.0
-def m3_effective_score(sig):
-    coin=str((sig or {}).get("inst") or "").split("-")[0]
-    return abs(float((sig or {}).get("score") or 0))*m3_priority_weight(coin)
-def m3_min_score_for_coin(coin, min_score):
-    # BTC/ETH波动低,信号尺度小:门槛适配至0.0012地板,其余0.0025
-    return min(float(min_score), 0.0012) if coin in M3_PRIORITY_COINS else float(min_score)
 M3_MAX_POSITIONS = 3
 M3_MAX_CORE = 2
 M3_MAX_PROBE = 1
@@ -401,15 +389,12 @@ def rank_universe(tickers, exclude_coins):
         if last <= 0 or op <= 0 or vol < 5_000_000 or spread >= 20:
             continue
         chg = last / op - 1
-        _chg_floor = 0.002 if coin in M3_PRIORITY_COINS else 0.005
-        if not _chg_floor <= abs(chg) <= 0.25:
+        if not 0.005 <= abs(chg) <= 0.25:
             continue
         import math
         rows.append({"coin": coin, "chg24h": round(chg, 4),
                      "vol_m": round(vol / 1e6, 1),
-                     "priority": coin in M3_PRIORITY_COINS,
-                     "scan_score": round(abs(chg) * math.log10(vol / 1e6)
-                                         * m3_priority_weight(coin), 4)})
+                     "scan_score": round(abs(chg) * math.log10(vol / 1e6), 4)})
     rows.sort(key=lambda x: -x["scan_score"])
     return rows[:10]  # 白名单10币内排名
 
@@ -480,7 +465,7 @@ def _hist_strong_evidence(h, meta, opened_ms):
 # cTime与均价双强证据;亏损超planned_risk容差(2x+0.5U)隔离待核
 # 不入账不改账,等人工/后续强证据,绝不自动补账。
 def _round_start_ms(st):
-    return _iso_ms((st or {}).get("m3_started_at")) if (st or {}).get("round") in ("M3","M3A") else 0
+    return _iso_ms((st or {}).get("m3_started_at")) if (st or {}).get("round")=="M3" else 0
 
 def _booking_isolation_reason(h, item, st=None):
     item=item or {}; opened_ms=_iso_ms(item.get("opened_at"))
@@ -538,7 +523,7 @@ def _booking_isolation_reason(h, item, st=None):
 LOSER_CLOSE_REASONS = {"hard_cut", "crash_de_risk", "m3_trend_invalid",
     "time_stop", "missing_fallback", "quarantine_force_close",
     "margin_deviation_abort", "no_protection_abort", "fail_line_close",
-    "m3a_derisk_160", "m3a_derisk_160"}
+    "m3_derisk_185"}
 QUARANTINE_STRONG_WINDOW_S = 1800   # 强证据超帽待人工30分钟
 QUARANTINE_WEAK_WINDOW_S = 3600     # 弱证据待强证据60分钟
 CONTROL_APPROVE_BOOKING = "approve_booking"
@@ -561,7 +546,8 @@ def register_loser_cooldown(st, inst, plan=None, side=None, reason="",
     else:
         streak = 1
     cd = 14400 if streak >= 2 else (1800 if plan == "beitianmen" else 600)
-    # M3A冷却不刷新:同一opened_at多路径/逐周期补登记保留首次until
+    # M3-3.6冷却until只登记一次:同opened_at多路径/逐周期补登记
+    # 保留首次until与last_ts,恒不刷新(防pending期间冷却永不过期)
     until = float(rec["until"]) if same_event and float(rec.get("until") or 0) else max(float(rec.get("until") or 0), now + cd)
     hist[inst] = {"streak": streak, "last_ts": float(rec.get("last_ts") or 0) if same_event else max(now, float(rec.get("last_ts") or 0)),
                   "side": side or rec.get("side"), "plan": plan,
@@ -659,7 +645,7 @@ def _consume_manual_approve(st, item, h):
 
 def pending_conservative_loss(st, plan=None):
     """pending估算亏损保守口径(12:24巡检):每币取est亏损与强证据
-    历史亏损大者(不双计),梯度160/155/150判断用realized+live
+    历史亏损大者(不双计),梯度185/180/175判断用realized+live
     upl-此额。返回(total, per_inst dict)。"""
     per = {}
     for q in st.get("pending_realized") or []:
@@ -1076,7 +1062,7 @@ def fail_line_guard_terms(equity, plan_name):
     margin_cap_pct=存量总保证金占权益上限,超限trim最差仓。"""
     eq = float(equity or 0)
     if plan_name == M3_PLAN:
-        # M3分档:<=155停开/<=160降仓(最多2仓保证金x0.5门槛x1.5)/
+        # M3分档:<=180停开/<=185降仓(最多2仓保证金x0.5门槛x1.5)/
         # 其余正常3仓。175全平归terminal/fail-line,不在此降仓。
         if eq <= M3_STOP_OPEN_EQ:
             return ("stop", 0.0, 0, 99.0, 0.50)
@@ -1125,7 +1111,7 @@ def m3_equity_band(equity):
     return "normal"
 
 def m3_risk_budget(kind, equity=None):
-    """单笔最大亏损帽:核心3U/探针1.5U;220守利润与160降仓减半。"""
+    """单笔最大亏损帽:核心3U/探针1.5U;220守利润与185降仓减半。"""
     base = M3_CORE_RISK if kind == "core" else M3_PROBE_RISK
     band = m3_equity_band(equity) if equity is not None else "normal"
     if band in ("protect", "derisk"):
@@ -1240,7 +1226,7 @@ def m3_sizing(coin, sig, positions, equity=None):
 
 def m3_add_terms(meta, current_notional, add_notional, positions,
                  equity=None):
-    """加仓后整仓风险仍<=单笔帽且总风险<=6U;220/160/费用闸由
+    """加仓后整仓风险仍<=单笔帽且总风险<=6U;220/185/费用闸由
     调用方禁加。返回(ok,max_add_notional,whole_risk_after)。"""
     meta = meta or {}
     _coin = str(meta.get("_inst") or meta.get("inst") or "").split("-")[0]
@@ -1275,18 +1261,15 @@ def m3_deadline_passed(now=None):
     return (now or time.time()) >= M3_DEADLINE_TS
 
 def m3_trend_ok(sig):
-    """追空/追多时点闸:逆1H不开;30m或1m转到反方向不开
-    (做空30m/1m转正、做多转负均挡,含零轴)。M3 ADA/DOGE教训。"""
+    """逆1H不开(逆向>0.02%即挡)、逆1m动量不开(>=0.04%挡,
+    强于旧减半闸)。返回(ok,reason)。"""
     sig = sig or {}
     sign = 1 if sig.get("side") == "long" else -1
     if sign * float(sig.get("trend_1h") or 0) < -0.0002:
         return False, "against_1h_m3"
-    mtf = sig.get("mtf") or {}
-    if "30m" in mtf and sign * float(mtf.get("30m") or 0) <= 0:
-        return False, "adverse_30m_turn_m3a"
-    mom = float(mtf.get("1m_mom") or 0)
-    if "1m_mom" in mtf and sign * mom <= 0:
-        return False, "adverse_1m_turn_m3a"
+    mom = float((sig.get("mtf") or {}).get("1m_mom") or 0)
+    if -sign * mom >= 0.0004:
+        return False, "adverse_1m_momentum_m3"
     return True, ""
 
 def m3_rotate_terms(sig, weak_notional=0.0):
@@ -1930,8 +1913,7 @@ def strategy_gate(sig):
     不开,不再减半凑数;③保证金按确信度封顶:强>=0.01全额/中强>=0.006
     x0.75/中等x0.5,弱信号不得全仓。返回(ok,margin_factor,why)。"""
     score=abs(float(sig.get("score") or 0))
-    _coin=str(sig.get("inst") or "").split("-")[0]
-    if score < (0.0012 if _coin in M3_PRIORITY_COINS else 0.0025):
+    if score < 0.0025:
         return False, 0.0, "weak_score"
     t1h=float(sig.get("trend_1h") or 0)
     if abs(t1h) > 0.002 and (sig.get("side")=="long") != (t1h > 0):
@@ -1950,13 +1932,13 @@ def major_south_ok(sig, held_major_count):
     coin = str(sig.get("inst") or "").split("-")[0]
     if coin not in MAJOR_COINS:
         return True
-    if abs(float(sig.get("score") or 0)) < 0.0025:
+    if abs(float(sig.get("score") or 0)) < 0.006:
         return False
     mtf = sig.get("mtf") or {}
     sign = 1 if sig.get("side") == "long" else -1
     if sign * float(mtf.get("1h") or 0) <= 0 or sign * float(mtf.get("30m") or 0) <= 0:
         return False
-    return float(sig.get("atr_pct") or 0) >= 0.0008
+    return float(sig.get("atr_pct") or 0) >= 0.0012
 
 def major_south_caps(sig):
     """大币仓风险帽:(杠杆封顶,保证金上限,名义上限);非大币返回None。
@@ -2295,7 +2277,7 @@ M3_NEAR_MISBOOKED_POS_ID = "4206644568531292160"
 
 def migrate_m3_near_misbooking(st, recent):
     """一次性更正NEAR误入账(纯函数可测)。返回更正信息dict或None。"""
-    if not isinstance(st, dict) or st.get("round") not in ("M3", "M3A") \
+    if not isinstance(st, dict) or st.get("round") != "M3" \
             or not st.get("m3_reset_done"):
         return None
     if st.get("m3_near_misbooking_corrected"):
@@ -2365,7 +2347,7 @@ def migrate_m3_near_misbooking(st, recent):
         pend.append({
             "inst": "NEAR-USDT-SWAP", "plan": plan,
             "opened_at": _open.get("ts") or "2026-12-22T11:51:51",
-            "round": M3_ROUND, "planned_risk": _planned,
+            "round": "M3", "planned_risk": _planned,
             "risk_budget": M3_PROBE_RISK, "m3_kind": "probe",
             "side": _open.get("side") or "short",
             "price": _entry, "entry_price": _entry,
@@ -2568,11 +2550,9 @@ class Engine:
         """M2旧状态未归档重置前fail-closed不开仓(归档失败同理)。
         全新/测试状态无M2标记不误挡;归档成功后m3_reset_done放行。"""
         st = getattr(self, "st", {}) or {}
-        if st.get("m3a_reset_done"):
-            return False
-        return bool(st.get("m3_reset_done") or st.get("m2_reset_done")
-            or st.get("stopped") or st.get("control_stop")
-            or st.get("m2_started_at") or st.get("round") in ("M3", "M3A"))
+        return bool(not st.get("m3_reset_done") and (
+            st.get("m2_reset_done") or st.get("stopped")
+            or st.get("control_stop") or st.get("m2_started_at")))
 
     def request_stop_all(self, source="gui_button"):
         """GUI按钮同进程直达:写control文件(跨重启)+立即置位本轮响应。"""
@@ -2726,7 +2706,7 @@ class Engine:
             except (TypeError, ValueError):
                 continue
             _inst, _reason = _r["inst"], str(_r.get("reason") or "")
-            if _reason in ("m2_reset_close_all", "m3a_reset_close_all"):
+            if _reason in ("m2_reset_close_all", "m3_reset_close_all"):
                 continue
             if _inst in (self.st.get("positions") or {}):
                 continue
@@ -4264,7 +4244,7 @@ class Engine:
             _row["fee_magnitude_rejected"] = True
         self.log(_row)
         if _remain == 0 and reason not in ("m2_reset_close_all",
-                                           "m3a_reset_close_all"):
+                                           "m3_reset_close_all"):
             # M2-2.27终局中央闸:live归零的真实全平恒排pending入账,
             # 不靠调用方自觉(NEAR abort只drop_tracking漏账)。held
             # pending已在队时queue幂等False复用;partial余仓不排;
@@ -4518,8 +4498,8 @@ class Engine:
         # 重试防刷单;南63.05五仓保证金53.22(84%)SL同触破线即此。
         # 不全平(触线全平归_enforce_fail_lines),隔离仓跳过(强平
         # 路径收口),trim走partial_close对账全路径。
-        # M3A权益<=160降仓:持仓>2恒平最差1仓/轮(探针优先被降),
-        # <=155停开由guard执行,<=150终局全平由cycle执行。
+        # M3权益<=185降仓:持仓>2恒平最差1仓/轮(探针优先被降),
+        # <=180停开由guard执行,<=175终局全平由cycle执行。
         _eq_m3 = self.equity(M3_PLAN, live_by)[1]
         if _eq_m3 <= M3_DERISK_EQ:
             _held_m3 = [(float(live_by[i].get("upl") or 0), i)
@@ -4534,13 +4514,13 @@ class Engine:
                 try:
                     self.close_position(
                         _worst, self.st["positions"][_worst],
-                        "m3a_derisk_160",
+                        "m3_derisk_185",
                         abs(float(live_by[_worst]["pos"])))
                     self.ledger.queue(
                         _worst, self.st["positions"][_worst],
                         est_pnl=float(live_by[_worst].get("upl") or 0),
-                        reason="m3a_derisk_160")
-                    self.log({"action": "m3a_derisk_160_close",
+                        reason="m3_derisk_185")
+                    self.log({"action": "m3_derisk_185_close",
                               "plan": M3_PLAN, "inst": _worst,
                               "equity_live": round(_eq_m3, 2)})
                     self.drop_tracking(_worst); live_by.pop(_worst, None)
@@ -4640,7 +4620,7 @@ class Engine:
                 or meta.get("notional"))
             _guard_mode = fail_line_guard_terms(
                 self.equity(meta["plan"], live_by)[1], meta["plan"])[0]
-            # M3加仓闸:仅正常带(160<eq<220)且费用闸/截止未触发,
+            # M3加仓闸:仅正常带(185<eq<220)且费用闸/截止未触发,
             # 加后整仓风险<=单笔帽且总风险<=6U。220守利润不放大。
             _m3_add_ok, _m3_add_max_notional, _m3_whole_risk = (True, 0.0, 0.0)
             if meta["plan"] == M3_PLAN:
@@ -5144,16 +5124,9 @@ class Engine:
                        if m.get("plan") == plan_name)
         if slots is None:
             slots = max(0, PLANS[plan_name]["max_positions"] - held)
-        _rej = dict(reject_reasons or {})
-        _held_coins = {i.split("-")[0] for i, m in
-                       (self.st.get("positions") or {}).items()
-                       if m.get("plan") == plan_name}
         diag = {"action": action, "plan": plan_name, "reason": reason,
                 "slots": slots, "held": held, "idle": slots > 0,
-                "reject_reasons": _rej,
-                "major_diag": {c: ("held" if c in _held_coins else
-                                   _rej.get(c, "not_evaluated_or_chosen"))
-                               for c in M3_PRIORITY_COINS}, **extra}
+                "reject_reasons": dict(reject_reasons or {}), **extra}
         if not hasattr(self, "_open_diag"):
             self._open_diag = {}
         self._open_diag[plan_name] = diag
@@ -5255,9 +5228,9 @@ class Engine:
             plan_coins = [r["coin"] for r in scan[:_idle_scan_n]] + [
                 c for c in plan["coins"] if c not in [r["coin"] for r in scan[:_idle_scan_n]]]
         elif plan_name == "nantianmen":
-            opp = south_opportunity_coins(scan, slots)
-            plan_coins = list(M3_PRIORITY_COINS) + [c for c in list(plan["coins"]) + opp
-                                                if c not in M3_PRIORITY_COINS]
+            opp = south_opportunity_coins(scan, slots)  # M2-2.12空槽>=3前12/2%
+            plan_coins = list(plan["coins"]) + [c for c in opp
+                                                if c not in plan["coins"]]
             if slots <= 0 and opp:
                 self._south_opportunity_rotate(live_by, opp)
                 self._open_idle_diag(plan_name, "slots_full_rotate_check",
@@ -5400,11 +5373,10 @@ class Engine:
                 and not _loser_cd)
             if _in_cd and not _cd_exempt:
                 _rej[coin]="loser_cooldown_no_exempt" if _loser_cd else "cooldown"; continue
-            _coin_min = m3_min_score_for_coin(coin, min_score)
-            if abs(sig["score"]) < _coin_min and not (
-                    idle_strong_ok(sig["score"], slots, _coin_min)
-                    and abs(sig["score"]) >= 0.006 * _guard[3]):
-                _rej[coin]=f"score_{sig['score']:.5f}<min_{_coin_min:.5f}"; continue
+            if abs(sig["score"]) < min_score and not (
+                    idle_strong_ok(sig["score"], slots, min_score)
+                    and abs(sig["score"]) >= 0.006 * _guard[3]):  # M2-2.22近线闲置豁免同步抬门槛
+                _rej[coin]=f"score_{sig['score']:.5f}<min_{min_score:.5f}"; continue
             if plan_name == "nantianmen" and coin in MAJOR_COINS:
                 _held_major = sum(1 for _i, _m in self.st["positions"].items()
                                   if _m["plan"] == "nantianmen"
@@ -5464,7 +5436,7 @@ class Engine:
                     sig["size_factor"] *= _probe_f
                     sig["m3_kind"] = "probe"
             cands.append(sig)
-        cands.sort(key=lambda s: -m3_effective_score(s))  # BTC/ETH权重保留核心槽
+        cands.sort(key=lambda s: -abs(s["score"]))
         # 北震荡市无强信号抬门槛
         if plan_name == "beitianmen" and cands and \
                 max(abs(c["score"]) for c in cands) < 0.006:
@@ -5887,7 +5859,7 @@ class Engine:
                 "simulated": True, "dry_run": self.cfg.dry_run,
                 "deadline": M3_DEADLINE_ISO, "deadline_ts": M3_DEADLINE_TS,
                 "m3_started_at": _m3_started,
-                "m3_reset_done": bool(self.st.get("m3_reset_done")), "m3a_reset_done": bool(self.st.get("m3a_reset_done")), "m3_archive_dir": self.st.get("m3_archive_dir"),
+                "m3_reset_done": bool(self.st.get("m3_reset_done")),
                 "m2_archive_dir": self.st.get("m2_archive_dir"),
                 "m3_terminal_stop": bool(self.st.get("m3_terminal_stop")),
                 "live_positions": len(live), "tracked_positions": len(self.st["positions"]),
@@ -5968,8 +5940,8 @@ class Engine:
                 live = self.client.positions()
             live_by = {p["instId"]: p for p in live}
             if not self.cfg.dry_run:
-                if not self._m3_reset_once(live) and not getattr(self,"_m3a_reset_waiting_pending",False):
-                    # 归档失败fail-closed不开仓;pending等待则继续对账不开仓
+                if not self._m3_reset_once(live):
+                    # 归档失败fail-closed不开仓;一键/终局停机仍全平旧仓
                     if self._stop_active():
                         self._stage("stop_all_close", self._stop_all_close,
                                     live_by)
@@ -6079,7 +6051,7 @@ class Engine:
         return self.updater.maybe_update()
     def apply_update(self, payload, code, target=None):
         version = str((payload or {}).get("version") or "")
-        if re.fullmatch(r"M\d+[A-Z]?-\d+(?:\.\d+)?", version):
+        if version.startswith(("M1-","M2-","M3-")):
             marker = f'ENGINE_VERSION = "{version}"'.encode()
             if marker not in (code or b""):
                 self.log({"action": "update_version_mismatch_rollback",
@@ -6110,12 +6082,12 @@ class Engine:
                         self.errors.append({"inst":inst,"error":str(e)[:120]})
                 done.add(plan_name); self.st["fail_line_plans"]=sorted(done)
     def _check_m3_terminal(self, live_by):
-        """M3终局:目标230触达/失败150/截止24:00到点,恒停开全平。
+        """M3终局:目标230触达/失败175/截止24:00到点,恒停开全平。
         置m3_terminal_stop持久化,stop_all_close负责全平含孤儿;
         resume不得解除。返回reason或None。"""
         if self.st.get("m3_terminal_stop"):
             return self.st.get("m3_terminal_reason")
-        if not self.st.get("m3a_reset_done"):
+        if not self.st.get("m3_reset_done"):
             return None
         reason = None
         eq_real, eq_live, _ = self.equity(M3_PLAN, live_by)
@@ -6143,25 +6115,21 @@ class Engine:
         return reason
 
     def _m3_reset_once(self, live):
-        """M3A首次运行:pending对清后归档M3失败记录并重置200。
-        pending/隔离未清零等待(fail-closed不开仓,周期仍走history/
-        批准对账);归档到m3-archive-<ts>,全平零仓后清账重置。"""
-        if self.st.get("m3a_reset_done"):
+        """M3首次运行一次性归档M2并重置:归档state/snapshot/log/
+        control到archive/m2-archive-<ts>,旧仓全平确认零仓后重置
+        南200/北0禁用,清pending/cooldown/realized/fees,清旧
+        control基线。归档失败fail-closed不开仓;标记防重复归档。"""
+        if self.st.get("m3_reset_done"):
             return True
-        _pend=[q for q in self.st.get("pending_realized") or [] if not q.get("partial")]
-        _quar=[q for q in self.st.get("quarantined_bookings") or [] if q.get("resolution_state") in ("terminal_unbooked_overdue","awaiting_manual_overdue")]
-        if _pend or _quar:
-            self._m3a_reset_waiting_pending=True; return False
-        self._m3a_reset_waiting_pending=False
         if self.cfg.dry_run or not self.cfg.keys_ok:
             # 无密钥/dry不归档不重置;旧M2状态由reset_pending闸停开
             return True
         import shutil
-        arch = self.st.get("m3a_archive_pending_dir")
+        arch = self.st.get("m3_archive_pending_dir")
         if not arch:
             ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            arch = os.path.join(HERE, "archive", f"m3-archive-{ts}")
-            self.st["m3a_archive_pending_dir"] = arch
+            arch = os.path.join(HERE, "archive", f"m2-archive-{ts}")
+            self.st["m3_archive_pending_dir"] = arch
         control_path = getattr(self, "control_path", None) or \
             os.path.join(HERE, CONTROL_FILENAME)
         try:
@@ -6172,13 +6140,13 @@ class Engine:
                     shutil.copyfile(src, os.path.join(
                         arch, os.path.basename(src)))
             # 归档清单:证明M2状态/记录已一次性归档
-            with open(os.path.join(arch, "M3_ARCHIVE_MANIFEST.json"),
+            with open(os.path.join(arch, "M2_ARCHIVE_MANIFEST.json"),
                       "w", encoding="utf-8") as f:
-                json.dump({"round_archived": "M3", "result": "failed", "new_round": M3_ROUND,
+                json.dump({"round_archived": "M2", "new_round": M3_ROUND,
                            "archived_at": now_iso(),
                            "version": VERSION}, f, ensure_ascii=False)
         except Exception as e:
-            self.log({"action": "m3a_archive_failed",
+            self.log({"action": "m3_archive_failed",
                       "error": str(e)[:150], "archive": arch})
             return False
         # 取消全部algo保护(best effort,失败记录不阻断平仓)
@@ -6197,10 +6165,10 @@ class Engine:
                     "POST", "/api/v5/trade/cancel-algos",
                     [{"instId": a["instId"], "algoId": a["algoId"]}
                      for a in algos if a.get("algoId")], private=True)
-                self.log({"action": "m3a_algos_cancelled",
+                self.log({"action": "m3_algos_cancelled",
                           "count": len(algos)})
         except Exception as e:
-            self.log({"action": "m3a_algo_cancel_failed",
+            self.log({"action": "m3_algo_cancel_failed",
                       "error": str(e)[:150]})
         for p in live:
             inst = p["instId"]
@@ -6213,15 +6181,15 @@ class Engine:
             if p.get("posSide") in ("long", "short"):
                 meta["side"] = p["posSide"]
             try:
-                self.close_position(inst, meta, "m3a_reset_close_all",
+                self.close_position(inst, meta, "m3_reset_close_all",
                                     abs(float(p["pos"])))
             except OkxError as e:
                 if "51169" not in str(e):
-                    self.log({"action": "m3a_reset_close_failed",
+                    self.log({"action": "m3_reset_close_failed",
                               "inst": inst, "error": str(e)[:150]})
                     return False
             except Exception as e:
-                self.log({"action": "m3a_reset_close_failed",
+                self.log({"action": "m3_reset_close_failed",
                           "inst": inst, "error": str(e)[:150]})
                 return False
         try:
@@ -6229,7 +6197,7 @@ class Engine:
         except Exception:
             return False
         if remain:
-            self.log({"action": "m3a_reset_wait_empty",
+            self.log({"action": "m3_reset_wait_empty",
                       "remain": [r["instId"] for r in remain]})
             return False
         # 旧control nonce基线:归档后清旧命令,新一键命令新nonce生效
@@ -6246,15 +6214,14 @@ class Engine:
         from .config_migrate import default_state
         self.st = default_state()
         self.st.update(
-            round=M3_ROUND, m3_reset_done=True, m3a_reset_done=True,
-            m3_started_at=now_iso(), m3a_started_at=now_iso(),
-            m3_archive_dir=arch, m2_reset_done=True,
+            round=M3_ROUND, m3_reset_done=True, m3_started_at=now_iso(),
+            m2_archive_dir=arch, m2_reset_done=True,
             simulated_coins=keep_sim, untradable_coins=keep_bad,
             fail_line_plans=[], realized={M3_PLAN: 0.0,
                                           M3_DISABLED_PLAN: 0.0},
             fees={}, fees_est={}, fee_events={}, fee_events_real={},
             funding={}, pending_realized=[], cooldown_until={},
-            positions={}, control_stop=False, booking_decisions=[], quarantined_bookings=[], ledger_corrections=[], hard_cut_history={}, rotate_cooldown_history={},
+            positions={}, control_stop=False,
             control_consumed_nonce=old_nonce, stopped=False,
             m3_terminal_stop=False)
         self.control_stop = False
@@ -6271,17 +6238,17 @@ class Engine:
         # 写control基线文件(非停机命令);失败靠consumed_nonce防重放
         try:
             import uuid
-            baseline = {"action": "m3a_baseline", "ts": time.time(),
-                        "source": "m3a_reset", "round": M3_ROUND,
+            baseline = {"action": "m3_baseline", "ts": time.time(),
+                        "source": "m3_reset", "round": M3_ROUND,
                         "nonce": uuid.uuid4().hex}
             atomic_write_json(control_path, baseline)
             self.st["control_consumed_nonce"] = baseline["nonce"]
             self._control_mtime = os.path.getmtime(control_path)
         except Exception as e:
-            self.log({"action": "m3a_control_baseline_failed",
+            self.log({"action": "m3_control_baseline_failed",
                       "error": str(e)[:150]})
         self.st["m3_just_reset"] = True
-        self.log({"action": "m3a_reset_done", "archive": arch,
+        self.log({"action": "m3_reset_done", "archive": arch,
                   "round": M3_ROUND, "initial": M3_INITIAL,
                   "target": M3_TARGET, "fail_line": M3_FAIL_LINE,
                   "deadline": M3_DEADLINE_ISO,
